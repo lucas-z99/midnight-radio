@@ -1,0 +1,727 @@
+"""Offline unit tests for Phase 2: ChunkerConfig, Normalizer, Packed Chunker, and Bench."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from ebooklib import epub
+
+from midnight_radio.chunker import (
+    DEFAULT_MAX_CHUNK_CHARS,
+    DEFAULT_TARGET_CHUNK_CHARS,
+    ENV_MAX_CHUNK_CHARS,
+    ENV_TARGET_CHUNK_CHARS,
+    ChunkerConfig,
+    chunk_chapter,
+    chunk_chapter_with_outliers,
+    format_outlier_summary,
+    is_playable,
+    normalize_for_tts,
+    resolve_bookmark_chunk,
+    split_sentences,
+    summarize_book_outliers,
+    summarize_chapter_outliers,
+)
+from midnight_radio.chunker.bench import (
+    KOKORO_PHONEME_LIMIT,
+    benchmark_book,
+    format_benchmark_report,
+    parse_chapter_selection,
+    parse_config_spec,
+)
+from midnight_radio.chunker.bench import (
+    main as bench_main,
+)
+from midnight_radio.config import AppConfig
+from midnight_radio.models import (
+    ChapterRecord,
+    Chunk,
+    Paragraph,
+    ParagraphKind,
+    ParsedBook,
+    ParsedChapter,
+)
+
+
+def _assert_chunk_invariants(
+    paragraphs: list[Paragraph],
+    chunks: list[Chunk],
+    config: ChunkerConfig,
+) -> None:
+    by_index = {p.index: p for p in paragraphs}
+    assert [c.seq for c in chunks] == list(range(len(chunks)))
+
+    prev_para_order: dict[int, int] = {}
+    prev_end_by_para: dict[int, int] = {}
+    para_pos = {p.index: idx for idx, p in enumerate(paragraphs)}
+
+    last_para_order = -1
+    for chunk in chunks:
+        para = by_index[chunk.paragraph_index]
+        assert para_pos[chunk.paragraph_index] >= last_para_order
+        last_para_order = para_pos[chunk.paragraph_index]
+
+        assert chunk.kind == para.kind
+        assert 0 <= chunk.char_start < chunk.char_end <= len(para.text)
+        assert para.text[chunk.char_start : chunk.char_end] == chunk.display_text
+        assert chunk.display_text == chunk.display_text.strip()
+
+        if chunk.paragraph_index in prev_end_by_para:
+            assert chunk.char_start >= prev_end_by_para[chunk.paragraph_index]
+        prev_end_by_para[chunk.paragraph_index] = chunk.char_end
+        prev_para_order[chunk.paragraph_index] = last_para_order
+
+        if chunk.playable:
+            assert chunk.tts_text != ""
+            assert any(ch.isalnum() for ch in chunk.tts_text)
+        else:
+            assert chunk.tts_text == ""
+
+        if chunk.hard_split:
+            assert len(chunk.display_text) <= config.max_chars
+
+
+def _write_test_epub(dest: Path) -> Path:
+    book = epub.EpubBook()
+    book.set_identifier("bench-test-1")
+    book.set_title("Bench Test Book")
+    book.set_language("en")
+    book.add_author("Ada Tester")
+
+    marathon = (
+        "When the clock struck twelve in the quiet square, "
+        + ", ".join(
+            f"a distant watchman paused beneath lantern {idx} to check the wind"
+            for idx in range(1, 8)
+        )
+        + "."
+    )
+
+    ch0 = epub.EpubHtml(title="Chapter One", file_name="ch1.xhtml", lang="en")
+    ch0.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h1>Chapter 1 - Arrival</h1>"
+        "<p>Dr. Watson stepped off the train. It was 8 p.m. in London.</p>"
+        "<p>* * *</p>"
+        "<p>“Wait—” she cried. “Did you hear that?”</p>"
+        "</body></html>"
+    )
+
+    ch1 = epub.EpubHtml(title="Chapter Two", file_name="ch2.xhtml", lang="en")
+    ch1.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h2>Chapter 2</h2>"
+        f"<p>{marathon}</p>"
+        "<p>❦</p>"
+        "<p>All was still again.</p>"
+        "</body></html>"
+    )
+
+    book.add_item(ch0)
+    book.add_item(ch1)
+    book.toc = (
+        epub.Link("ch1.xhtml", "Chapter One", "c1"),
+        epub.Link("ch2.xhtml", "Chapter Two", "c2"),
+    )
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", ch0, ch1]
+    epub.write_epub(str(dest), book, options={"raise_exceptions": True})
+    return dest
+
+
+# --- ChunkerConfig & AppConfig ---
+
+
+def test_chunker_config_defaults_env_overrides_and_validation() -> None:
+    cfg = ChunkerConfig()
+    assert cfg.target_chars == DEFAULT_TARGET_CHUNK_CHARS == 350
+    assert cfg.max_chars == DEFAULT_MAX_CHUNK_CHARS == 450
+    assert cfg.to_dict() == {"target_chars": 350, "max_chars": 450}
+
+    env_cfg = ChunkerConfig.from_env(
+        {
+            ENV_TARGET_CHUNK_CHARS: " 280 ",
+            ENV_MAX_CHUNK_CHARS: "400",
+        }
+    )
+    assert env_cfg == ChunkerConfig(target_chars=280, max_chars=400)
+
+    overridden = env_cfg.with_overrides(max_chars=420)
+    assert overridden == ChunkerConfig(target_chars=280, max_chars=420)
+    assert env_cfg.with_overrides(target_chars=300) == ChunkerConfig(
+        target_chars=300, max_chars=400
+    )
+
+    app_cfg = AppConfig(target_chunk_chars=260, max_chunk_chars=380)
+    assert app_cfg.chunker_config == ChunkerConfig(target_chars=260, max_chars=380)
+
+    for bad_env in (
+        {ENV_TARGET_CHUNK_CHARS: "abc"},
+        {ENV_TARGET_CHUNK_CHARS: "   "},
+        {ENV_MAX_CHUNK_CHARS: "100"},
+    ):
+        with pytest.raises(ValueError):
+            ChunkerConfig.from_env(bad_env)
+
+    for kwargs in (
+        {"target_chars": 0, "max_chars": 100},
+        {"target_chars": -10, "max_chars": 100},
+        {"target_chars": 300, "max_chars": 250},
+        {"target_chars": True, "max_chars": 100},
+        {"target_chars": 100, "max_chars": False},
+    ):
+        with pytest.raises(ValueError):
+            ChunkerConfig(**kwargs)  # type: ignore[arg-type]
+
+
+# --- Normalization & Playability ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("“Hello,” ‘she’ said.", '"Hello," \'she\' said.'),
+        ("«Bonjour» — dit-il.", '"Bonjour", dit-il.'),
+        ("Hello—world", "Hello, world"),
+        ("Hello — world", "Hello, world"),
+        ("“Wait—” she cried.", '"Wait," she cried.'),
+        ("He paused—“not today.”", 'He paused, "not today."'),
+        ("He paused — “not today.”", 'He paused, "not today."'),
+        ("— Hello there.", "Hello there."),
+        ("“— Hello there.”", '"Hello there."'),
+        ("Wait!—No!", "Wait! No!"),
+        ("Wait!—", "Wait!"),
+        ("“Wait!”—he cried.", '"Wait!" he cried.'),
+        ("1914–1918", "1914 to 1918"),
+        ("London – Paris", "London, Paris"),
+        ("mother–daughter bond", "mother-daughter bond"),
+        ("Chapter 1 - Father Ferapont", "Chapter 1, Father Ferapont"),
+        ("5 - 3 = 2", "5 - 3 = 2"),
+        ("Wait… what? . . . Maybe… .", "Wait... what? ... Maybe..."),
+        ("Tom & Jerry at AT&T", "Tom and Jerry at AT&T"),
+        ("Soft\u00adhyphen\u200bword café Łódź", "Softhyphenword café Łódź"),
+    ],
+)
+def test_normalize_for_tts_speech_rules(raw: str, expected: str) -> None:
+    assert normalize_for_tts(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "kind", "expected"),
+    [
+        ("Chapter 1", "h1", "Chapter 1."),
+        ("Chapter 1 - Father Ferapont", "h2", "Chapter 1, Father Ferapont."),
+        ("Who Did It?", "h2", "Who Did It?"),
+        ("Prologue:", "h3", "Prologue:"),
+        ("Part One;", "h4", "Part One;"),
+        ("“It’s Always Interesting”", "h2", '"It\'s Always Interesting".'),
+        ("* * *", "h2", ""),
+        ("Body line", "p", "Body line"),
+    ],
+)
+def test_normalize_for_tts_heading_cues(
+    raw: str, kind: ParagraphKind, expected: str
+) -> None:
+    assert normalize_for_tts(raw, kind=kind) == expected
+    if kind == "h1":
+        assert normalize_for_tts(raw, kind=kind, add_heading_cue=False) == "Chapter 1"
+
+
+@pytest.mark.parametrize(
+    "divider",
+    ["* * *", "***", "—", "―", "• • •", "❦", "---", "...", "† ‡ †", "   \u00a0  "],
+)
+def test_non_playable_dividers_return_empty_and_unplayable(divider: str) -> None:
+    assert is_playable(divider) is False
+    assert normalize_for_tts(divider) == ""
+    assert normalize_for_tts(divider, kind="h2") == ""
+
+
+def test_normalize_for_tts_is_idempotent() -> None:
+    samples: list[tuple[str, ParagraphKind]] = [
+        ("“Wait—” she cried… 1914–1918 & beyond.", "p"),
+        ("Chapter 4 - Rebellion", "h2"),
+        ("“It’s Always Interesting”", "h2"),
+        ("He paused—“not today.”", "p"),
+        ("* * *", "p"),
+    ]
+    for raw, kind in samples:
+        once = normalize_for_tts(raw, kind=kind)
+        twice = normalize_for_tts(once, kind=kind)
+        assert twice == once
+
+
+# --- Abbreviation-Aware Sentence Splitting ---
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_sentences"),
+    [
+        (
+            "Dr. Watson met Mr. and Mrs. Smith at St. Paul's. Prof. Reed joined Ms. Lee.",
+            [
+                "Dr. Watson met Mr. and Mrs. Smith at St. Paul's.",
+                "Prof. Reed joined Ms. Lee.",
+            ],
+        ),
+        (
+            "We visited the U.S. coast, e.g. Maine, i.e. Portland. Then we flew home.",
+            [
+                "We visited the U.S. coast, e.g. Maine, i.e. Portland.",
+                "Then we flew home.",
+            ],
+        ),
+        (
+            "Bring apples, pears, etc. for the picnic. Pack plates, cups, etc. Next we drive.",
+            [
+                "Bring apples, pears, etc. for the picnic.",
+                "Pack plates, cups, etc.",
+                "Next we drive.",
+            ],
+        ),
+        (
+            "See Ch. 2, No. 4, pp. 12–18 vs. Fig. 1. Read carefully.",
+            [
+                "See Ch. 2, No. 4, pp. 12–18 vs. Fig. 1.",
+                "Read carefully.",
+            ],
+        ),
+        (
+            "J. R. R. Tolkien wrote it. John F. Kennedy spoke. Nor did I. He left.",
+            [
+                "J. R. R. Tolkien wrote it.",
+                "John F. Kennedy spoke.",
+                "Nor did I.",
+                "He left.",
+            ],
+        ),
+        (
+            "Plan A. The team moved immediately. A. A. Milne wrote Winnie.",
+            [
+                "Plan A.",
+                "The team moved immediately.",
+                "A. A. Milne wrote Winnie.",
+            ],
+        ),
+        (
+            "Pi is 3.14 and costs $12.99 for v1.2.3 today. That is cheap.",
+            [
+                "Pi is 3.14 and costs $12.99 for v1.2.3 today.",
+                "That is cheap.",
+            ],
+        ),
+        (
+            "Wait... what? Well... I suppose so. “I tried…” She sighed. “I tried…” she whispered.",
+            [
+                "Wait... what?",
+                "Well... I suppose so.",
+                "“I tried…”",
+                "She sighed.",
+                "“I tried…” she whispered.",
+            ],
+        ),
+        (
+            "Do not grieve … . Never until now have I cried.",
+            [
+                "Do not grieve … .",
+                "Never until now have I cried.",
+            ],
+        ),
+        (
+            "“Stop!” she cried. “Run!” He ran. “What?!” she gasped.",
+            [
+                "“Stop!” she cried.",
+                "“Run!”",
+                "He ran.",
+                "“What?!” she gasped.",
+            ],
+        ),
+        (
+            "1. First item. 2. Second item. He arrived in 1999. Then he left.",
+            [
+                "1. First item.",
+                "2. Second item.",
+                "He arrived in 1999.",
+                "Then he left.",
+            ],
+        ),
+    ],
+)
+def test_split_sentences_preserves_abbreviations_initials_and_quotes(
+    text: str, expected_sentences: list[str]
+) -> None:
+    spans = split_sentences(text)
+    assert [span.slice(text) for span in spans] == expected_sentences
+    for span in spans:
+        assert span.slice(text) == span.slice(text).strip()
+
+
+# --- Packed Chunker & Multi-Config Behavior ---
+
+
+def test_chunk_chapter_respects_paragraph_boundaries_and_config_sizes() -> None:
+    paragraphs = [
+        Paragraph(index=0, kind="h1", text="Chapter 1 - Night Watch"),
+        Paragraph(
+            index=1,
+            kind="p",
+            text=(
+                "Short first sentence. Short second sentence. "
+                "Short third sentence. Short fourth sentence. "
+                "Short fifth sentence. Short sixth sentence. "
+                "Short seventh sentence. Short eighth sentence."
+            ),
+        ),
+        Paragraph(index=2, kind="p", text="* * *"),
+        Paragraph(
+            index=3,
+            kind="blockquote",
+            text="A single medium sentence that comfortably sits between target and max bounds.",
+        ),
+        Paragraph(index=4, kind="li", text="Final list item."),
+    ]
+
+    for cfg in (
+        ChunkerConfig(target_chars=50, max_chars=90),
+        ChunkerConfig(target_chars=120, max_chars=200),
+        ChunkerConfig(target_chars=350, max_chars=450),
+    ):
+        chunks = chunk_chapter(paragraphs, cfg)
+        _assert_chunk_invariants(paragraphs, chunks, cfg)
+
+        # Paragraph 0 heading never merges with paragraph 1
+        assert [c for c in chunks if c.paragraph_index == 0][0].tts_text == (
+            "Chapter 1, Night Watch."
+        )
+        # Paragraph 2 divider is always non-playable
+        div_chunks = [c for c in chunks if c.paragraph_index == 2]
+        assert len(div_chunks) == 1
+        assert div_chunks[0].playable is False
+        assert div_chunks[0].tts_text == ""
+        # API dict omits internal tts_text / hard_split
+        api_dict = chunks[0].to_api_dict()
+        assert set(api_dict.keys()) == {
+            "seq",
+            "paragraph_index",
+            "char_start",
+            "char_end",
+            "kind",
+            "playable",
+            "display_text",
+        }
+
+    small = chunk_chapter(paragraphs, ChunkerConfig(target_chars=50, max_chars=90))
+    medium = chunk_chapter(paragraphs, ChunkerConfig(target_chars=120, max_chars=200))
+    large = chunk_chapter(paragraphs, ChunkerConfig(target_chars=350, max_chars=450))
+    assert len(small) > len(medium) > len(large)
+
+    # Single sentence between target_chars (50) and max_chars (90) stays intact, not hard-split
+    p3_chunks = [c for c in small if c.paragraph_index == 3]
+    assert len(p3_chunks) == 1
+    assert p3_chunks[0].hard_split is False
+
+
+def test_hard_split_tiers_and_numeric_guards() -> None:
+    cfg = ChunkerConfig(target_chars=60, max_chars=80)
+
+    # 1. Clause boundary near midpoint (; / : / —), never splitting 12:30
+    clause_text = (
+        "At 12:30 the train arrived at the quiet station; "
+        "every passenger stepped out onto the damp stone platform."
+    )
+    # 2. Comma boundary near midpoint, never splitting 1,000
+    comma_text = (
+        "Over 1,000 lanterns flickered softly above the river, "
+        "casting pale golden reflections across the midnight water."
+    )
+    # 3. Whitespace fallback (no punctuation)
+    ws_text = " ".join(["lantern"] * 18)
+    # 4. Unbroken no-space token fallback
+    token_text = "a" * 190
+
+    paragraphs = [
+        Paragraph(index=0, kind="p", text=clause_text),
+        Paragraph(index=1, kind="p", text=comma_text),
+        Paragraph(index=2, kind="p", text=ws_text),
+        Paragraph(index=3, kind="p", text=token_text),
+    ]
+
+    chunks, hard_splits, dividers = chunk_chapter_with_outliers(paragraphs, cfg)
+    _assert_chunk_invariants(paragraphs, chunks, cfg)
+    assert dividers == []
+    assert len(hard_splits) == 4
+
+    for item in hard_splits:
+        assert all(length <= cfg.max_chars for length in item.chunk_lengths)
+        assert item.chunk_count >= 2
+
+    assert hard_splits[0].split_boundaries == ["clause"]
+    p0 = [c.display_text for c in chunks if c.paragraph_index == 0]
+    assert p0[0].endswith(";")
+    assert "12:30" in p0[0]
+
+    assert hard_splits[1].split_boundaries == ["comma"]
+    p1 = [c.display_text for c in chunks if c.paragraph_index == 1]
+    assert p1[0].endswith(",")
+    assert "1,000" in p1[0]
+
+    assert hard_splits[2].split_boundaries == ["whitespace"]
+    assert hard_splits[3].split_boundaries == ["char"]
+    assert sum(len(c.display_text) for c in chunks if c.paragraph_index == 3) == 190
+
+
+def test_hard_split_never_creates_orphan_punctuation_and_heading_cue_is_last() -> None:
+    cfg = ChunkerConfig(target_chars=40, max_chars=50)
+    paragraphs = [
+        Paragraph(
+            index=0,
+            kind="h2",
+            text="A Very Long Chapter Title That Requires Two Parts to Read Aloud",
+        ),
+        Paragraph(
+            index=1,
+            kind="p",
+            text=("word " * 14).strip() + " ... ",
+        ),
+    ]
+    chunks = chunk_chapter(paragraphs, cfg)
+    _assert_chunk_invariants(paragraphs, chunks, cfg)
+
+    heading_chunks = [c for c in chunks if c.paragraph_index == 0]
+    assert len(heading_chunks) >= 2
+    assert not heading_chunks[0].tts_text.endswith(".")
+    assert heading_chunks[-1].tts_text.endswith(".")
+
+    p1_chunks = [c for c in chunks if c.paragraph_index == 1]
+    assert all(c.playable for c in p1_chunks)
+
+
+# --- Bookmark Resolution ---
+
+
+def test_resolve_bookmark_chunk_across_configs_gaps_and_dividers() -> None:
+    paragraphs = [
+        Paragraph(index=0, kind="h1", text="Heading"),
+        Paragraph(
+            index=1,
+            kind="p",
+            text="Sentence one is short. Sentence two is also short. Sentence three ends here.",
+        ),
+        Paragraph(index=2, kind="p", text="* * *"),
+        Paragraph(index=3, kind="p", text=""),
+        Paragraph(index=4, kind="p", text="After the break."),
+        Paragraph(index=5, kind="p", text="***"),
+    ]
+
+    anchor_word = "Sentence three"
+    anchor_offset = paragraphs[1].text.index(anchor_word)
+
+    for cfg in (
+        ChunkerConfig(target_chars=30, max_chars=50),
+        ChunkerConfig(target_chars=55, max_chars=80),
+        ChunkerConfig(target_chars=350, max_chars=450),
+    ):
+        chunks = chunk_chapter(paragraphs, cfg)
+        resolved = resolve_bookmark_chunk(chunks, paragraph_index=1, char_offset=anchor_offset)
+        assert resolved is not None
+        assert resolved.paragraph_index == 1
+        assert resolved.char_start <= anchor_offset < resolved.char_end
+        assert anchor_word in resolved.display_text
+
+    small_chunks = chunk_chapter(paragraphs, ChunkerConfig(target_chars=30, max_chars=50))
+    # Inter-chunk whitespace offset advances to next chunk in same paragraph
+    space_offset = small_chunks[1].char_end
+    between = resolve_bookmark_chunk(small_chunks, paragraph_index=1, char_offset=space_offset)
+    assert between is not None
+    assert between.seq == small_chunks[2].seq
+
+    # Bookmark on divider (paragraph 2) advances to next playable chunk (paragraph 4)
+    from_div = resolve_bookmark_chunk(small_chunks, paragraph_index=2, char_offset=0)
+    assert from_div is not None
+    assert from_div.paragraph_index == 4
+
+    # Bookmark on skipped empty paragraph (paragraph 3) advances to paragraph 4
+    from_empty = resolve_bookmark_chunk(small_chunks, paragraph_index=3, char_offset=0)
+    assert from_empty is not None
+    assert from_empty.paragraph_index == 4
+
+    # Bookmark on trailing divider (paragraph 5) falls back to last playable chunk (paragraph 4)
+    from_end_div = resolve_bookmark_chunk(small_chunks, paragraph_index=5, char_offset=0)
+    assert from_end_div is not None
+    assert from_end_div.paragraph_index == 4
+
+    # Past-end paragraph falls back to last playable chunk
+    past_end = resolve_bookmark_chunk(small_chunks, paragraph_index=99, char_offset=0)
+    assert past_end is not None
+    assert past_end.paragraph_index == 4
+
+    # Divider-only or empty chapter returns None
+    div_only_chunks = chunk_chapter([Paragraph(index=0, kind="p", text="* * *")])
+    assert resolve_bookmark_chunk(div_only_chunks, paragraph_index=0, char_offset=0) is None
+    assert resolve_bookmark_chunk([], paragraph_index=0, char_offset=0) is None
+
+    with pytest.raises(ValueError):
+        resolve_bookmark_chunk(small_chunks, paragraph_index=-1, char_offset=0)
+    with pytest.raises(ValueError):
+        resolve_bookmark_chunk(small_chunks, paragraph_index=0, char_offset=-1)
+
+
+# --- Outlier Summaries ---
+
+
+def test_outlier_summaries_for_chapter_and_book() -> None:
+    cfg = ChunkerConfig(target_chars=80, max_chars=100)
+    marathon = "Word " * 25 + "end."
+    book = ParsedBook(
+        title="Outlier Novel",
+        author="Author",
+        file_hash="hash-1",
+        chapters=[
+            ParsedChapter(
+                chapter_index=0,
+                title="Clean Chapter",
+                paragraphs=[Paragraph(index=0, kind="p", text="Clean short sentence.")],
+            ),
+            ParsedChapter(
+                chapter_index=1,
+                title="Outlier Chapter",
+                paragraphs=[
+                    Paragraph(index=0, kind="p", text=marathon),
+                    Paragraph(index=1, kind="p", text="* * *"),
+                ],
+            ),
+        ],
+    )
+
+    clean_summary = summarize_chapter_outliers(book.chapters[0], cfg)
+    assert clean_summary.has_outliers is False
+    assert clean_summary.hard_split_sentence_count == 0
+    assert clean_summary.non_playable_divider_count == 0
+
+    record = ChapterRecord(
+        book_id="b1",
+        chapter_index=1,
+        title="Outlier Chapter",
+        paragraphs=book.chapters[1].paragraphs,
+    )
+    ch_summary = summarize_chapter_outliers(record, cfg)
+    assert ch_summary.has_outliers is True
+    assert ch_summary.hard_split_sentence_count == 1
+    assert ch_summary.hard_split_chunk_count == 2
+    assert ch_summary.non_playable_divider_count == 1
+    assert ch_summary.non_playable_dividers[0].display_text == "* * *"
+
+    book_summary = summarize_book_outliers(book, cfg)
+    assert book_summary.has_outliers is True
+    assert book_summary.chapter_count == 2
+    assert len(book_summary.outlier_chapters) == 1
+    assert book_summary.hard_split_sentence_count == 1
+    assert book_summary.non_playable_divider_count == 1
+
+    serialized = book_summary.to_dict()
+    assert serialized["hard_split_sentence_count"] == 1
+    assert serialized["non_playable_divider_count"] == 1
+    assert serialized["outlier_chapter_count"] == 1
+
+    rendered = format_outlier_summary(book_summary, max_examples=5)
+    assert "Outlier Novel" in rendered
+    assert "Hard-split examples:" in rendered
+    assert "Non-playable divider examples:" in rendered
+    assert "'* * *'" in rendered
+
+
+# --- Benchmark Utility ---
+
+
+def test_bench_parsers_hooks_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert parse_config_spec("280:400") == ChunkerConfig(280, 400)
+    with pytest.raises(ValueError):
+        parse_config_spec("bad")
+    with pytest.raises(ValueError):
+        parse_config_spec("400:200")
+
+    assert parse_chapter_selection("0,2-3", 5) == [0, 2, 3]
+    with pytest.raises(ValueError):
+        parse_chapter_selection("0-5", 5)
+    with pytest.raises(ValueError):
+        parse_chapter_selection("3-1", 5)
+
+    epub_path = _write_test_epub(tmp_path / "sample.epub")
+
+    # Direct library benchmark with optional Phase 3 hooks (in-memory only unless sample_dir set)
+    from midnight_radio.parsers import EpubParser
+
+    parsed = EpubParser().parse(epub_path)
+    configs = [ChunkerConfig(120, 180), ChunkerConfig(350, 450)]
+
+    def fake_phonemes(tts_text: str) -> int:
+        # Push one split chunk over 510 and another near threshold to verify flagging
+        return len(tts_text) * 2 + 15
+
+    def fake_synth(tts_text: str, voice: str, speed: float) -> tuple[bytes, int]:
+        return (b"RIFFfakewav", 24_000)
+
+    results = benchmark_book(
+        parsed,
+        configs,
+        phoneme_counter=fake_phonemes,
+        phoneme_warn_threshold=200,
+        synthesizer=fake_synth,
+        audio_sample_limit=2,
+    )
+    assert len(results) == 2
+    assert results[0].total_chunks > results[1].total_chunks
+    assert results[0].non_playable_dividers == 2
+    assert results[1].phoneme_stats is not None
+    assert results[1].phoneme_stats.hard_limit == KOKORO_PHONEME_LIMIT
+    assert results[1].phoneme_stats.near_limit_count == 2
+    assert results[1].phoneme_stats.over_limit_count == 1
+    assert results[0].audio_stats is not None
+    assert results[0].audio_stats.chunks_synthesized == 2
+    assert results[0].audio_stats.sample_paths == []
+
+    report = format_benchmark_report(parsed.title, results, max_outliers=3)
+    assert "Midnight Radio Chunker Benchmark" in report
+    assert "120:180" in report
+    assert "350:450" in report
+
+    # Verify WAV files are written only when sample_dir is explicitly provided
+    sample_dir = tmp_path / "samples"
+    with_samples = benchmark_book(
+        parsed,
+        [ChunkerConfig(350, 450)],
+        synthesizer=fake_synth,
+        audio_sample_limit=2,
+        sample_dir=sample_dir,
+    )
+    assert with_samples[0].audio_stats is not None
+    assert len(with_samples[0].audio_stats.sample_paths) == 2
+    assert all(Path(p).is_file() for p in with_samples[0].audio_stats.sample_paths)
+
+    # CLI execution: text mode with optional Phase 3 flag note
+    exit_code = bench_main(
+        [str(epub_path), "--config", "140:200", "--config", "350:450", "--phonemes"]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "Bench Test Book" in captured.out
+    assert "140:200" in captured.out
+    assert "Phase 3" in captured.err
+
+    # CLI execution: JSON mode on selected chapter
+    json_code = bench_main(
+        [str(epub_path), "--chapters", "1", "--config", "140:200", "--json"]
+    )
+    assert json_code == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["book_title"] == "Bench Test Book"
+    assert len(json_out["results"]) == 1
+    assert json_out["results"][0]["chapters_analyzed"] == 1
+    assert json_out["results"][0]["outliers"]["hard_split_sentence_count"] >= 1

@@ -7,9 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from midnight_radio.chunker.config import (
+    DEFAULT_MAX_CHUNK_CHARS,
+    DEFAULT_TARGET_CHUNK_CHARS,
+    ENV_MAX_CHUNK_CHARS,
+    ENV_TARGET_CHUNK_CHARS,
+    ChunkerConfig,
+)
+
 DEFAULT_DATA_DIR = Path("data")
-DEFAULT_TARGET_CHUNK_CHARS = 350
-DEFAULT_MAX_CHUNK_CHARS = 450
 DEFAULT_AUDIO_CACHE_SIZE = 32
 DEFAULT_VOICE = "af_heart"
 DEFAULT_SPEED = 1.0
@@ -110,6 +116,14 @@ class AppConfig:
             else self.data_dir / "library.db"
         )
 
+    @property
+    def chunker_config(self) -> ChunkerConfig:
+        """Runtime chunker sizing derived from application configuration."""
+        return ChunkerConfig(
+            target_chars=self.target_chunk_chars,
+            max_chars=self.max_chunk_chars,
+        )
+
     def ensure_dirs(self) -> None:
         """Create configured data, books, models, and database parent directories."""
         for directory in (self.data_dir, self.books_dir, self.models_dir, self.db_path.parent):
@@ -126,10 +140,10 @@ class AppConfig:
             models_dir_override=_parse_optional_path(source, "MIDNIGHT_MODEL_DIR"),
             db_path_override=_parse_optional_path(source, "MIDNIGHT_DB_PATH"),
             target_chunk_chars=_parse_int(
-                source, "MIDNIGHT_TARGET_CHUNK_CHARS", DEFAULT_TARGET_CHUNK_CHARS
+                source, ENV_TARGET_CHUNK_CHARS, DEFAULT_TARGET_CHUNK_CHARS
             ),
             max_chunk_chars=_parse_int(
-                source, "MIDNIGHT_MAX_CHUNK_CHARS", DEFAULT_MAX_CHUNK_CHARS
+                source, ENV_MAX_CHUNK_CHARS, DEFAULT_MAX_CHUNK_CHARS
             ),
             audio_cache_size=_parse_int(
                 source, "MIDNIGHT_AUDIO_CACHE_SIZE", DEFAULT_AUDIO_CACHE_SIZE

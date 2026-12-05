@@ -126,3 +126,30 @@ class SaveBookResult:
 
     book: BookRecord
     already_exists: bool
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """A dynamically computed display/TTS chunk mapped back to a source paragraph."""
+
+    seq: int
+    paragraph_index: int
+    char_start: int
+    char_end: int
+    kind: ParagraphKind
+    playable: bool
+    display_text: str
+    tts_text: str
+    hard_split: bool = False
+
+    def to_api_dict(self) -> dict[str, Any]:
+        """Serialize public reader chunk fields matching the chapter API contract."""
+        return {
+            "seq": self.seq,
+            "paragraph_index": self.paragraph_index,
+            "char_start": self.char_start,
+            "char_end": self.char_end,
+            "kind": self.kind,
+            "playable": self.playable,
+            "display_text": self.display_text,
+        }
