@@ -1,0 +1,528 @@
+"""Kokoro-82M ONNX engine adapter, English G2P setup, safety splitter, and model downloader."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import threading
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+
+from midnight_radio.chunker.normalize import is_playable
+from midnight_radio.config import DEFAULT_VOICE, AppConfig
+from midnight_radio.tts.base import (
+    InvalidSpeechTextError,
+    InvalidVoiceError,
+    ModelNotReadyError,
+    ModelStatus,
+    VoiceInfo,
+    pcm_to_wav_bytes,
+    validate_speed,
+)
+
+MODEL_FILENAME = "kokoro-v1.0.onnx"
+VOICES_FILENAME = "voices-v1.0.bin"
+MODEL_RELEASE_BASE_URL = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1"
+)
+MODEL_URL = f"{MODEL_RELEASE_BASE_URL}/{MODEL_FILENAME}"
+VOICES_URL = f"{MODEL_RELEASE_BASE_URL}/{VOICES_FILENAME}"
+MODEL_FILES: tuple[tuple[str, str], ...] = (
+    (MODEL_FILENAME, MODEL_URL),
+    (VOICES_FILENAME, VOICES_URL),
+)
+
+KOKORO_MAX_PHONEMES = 510
+KOKORO_SAMPLE_RATE = 24_000
+
+CURATED_ENGLISH_VOICES: tuple[VoiceInfo, ...] = (
+    # American English (Female)
+    VoiceInfo(id="af_heart", name="Heart (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_alloy", name="Alloy (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_aoede", name="Aoede (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_bella", name="Bella (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_jessica", name="Jessica (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_kore", name="Kore (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_nicole", name="Nicole (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_nova", name="Nova (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_river", name="River (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_sarah", name="Sarah (US Female)", accent="en-us", gender="female"),
+    VoiceInfo(id="af_sky", name="Sky (US Female)", accent="en-us", gender="female"),
+    # American English (Male)
+    VoiceInfo(id="am_adam", name="Adam (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_echo", name="Echo (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_eric", name="Eric (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_fenrir", name="Fenrir (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_liam", name="Liam (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_michael", name="Michael (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_onyx", name="Onyx (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_puck", name="Puck (US Male)", accent="en-us", gender="male"),
+    VoiceInfo(id="am_santa", name="Santa (US Male)", accent="en-us", gender="male"),
+    # British English (Female)
+    VoiceInfo(id="bf_alice", name="Alice (UK Female)", accent="en-gb", gender="female"),
+    VoiceInfo(id="bf_emma", name="Emma (UK Female)", accent="en-gb", gender="female"),
+    VoiceInfo(id="bf_isabella", name="Isabella (UK Female)", accent="en-gb", gender="female"),
+    VoiceInfo(id="bf_lily", name="Lily (UK Female)", accent="en-gb", gender="female"),
+    # British English (Male)
+    VoiceInfo(id="bm_daniel", name="Daniel (UK Male)", accent="en-gb", gender="male"),
+    VoiceInfo(id="bm_fable", name="Fable (UK Male)", accent="en-gb", gender="male"),
+    VoiceInfo(id="bm_george", name="George (UK Male)", accent="en-gb", gender="male"),
+    VoiceInfo(id="bm_lewis", name="Lewis (UK Male)", accent="en-gb", gender="male"),
+)
+
+CURATED_VOICES_BY_ID: dict[str, VoiceInfo] = {
+    voice.id: voice for voice in CURATED_ENGLISH_VOICES
+}
+
+_SENTENCE_PAUSE_RE = re.compile(r"[.!?…]+[\"'\)\]\u201d\u2019]*(?=\s+)")
+_CLAUSE_PAUSE_RE = re.compile(r"[;:,\u2014\u2013]+[\"'\)\]\u201d\u2019]*(?=\s+)")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+_COLLAPSE_WS_RE = re.compile(r"\s+")
+
+
+def is_british_voice(voice: str) -> bool:
+    """Return True when the voice ID selects British English (``bf_*`` / ``bm_*``)."""
+    info = CURATED_VOICES_BY_ID.get(voice)
+    if info is not None:
+        return info.accent == "en-gb"
+    return voice.strip().lower().startswith(("bf_", "bm_"))
+
+
+def configure_espeak_wrapper() -> None:
+    """Point phonemizer's EspeakWrapper at the bundled espeakng-loader binaries."""
+    import espeakng_loader
+    from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+    EspeakWrapper.set_library(espeakng_loader.get_library_path())
+    try:
+        EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
+    except AttributeError:
+        # Older/custom wrapper implementations may omit set_data_path.
+        pass
+
+
+def _find_split_halves(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    use_end: bool,
+    prefer_window: bool,
+) -> tuple[str, str] | None:
+    length = len(text)
+    mid = length // 2
+    win_start = length // 4
+    win_end = (length * 3) // 4
+
+    candidates: list[tuple[int, str, str]] = []
+    for match in pattern.finditer(text):
+        pos = match.end() if use_end else match.start()
+        if pos <= 0 or pos >= length:
+            continue
+        left = text[:pos].strip()
+        right = text[pos:].strip()
+        if not left or not right:
+            continue
+        if len(left) >= length or len(right) >= length:
+            continue
+        candidates.append((pos, left, right))
+
+    if not candidates:
+        return None
+
+    if prefer_window:
+        in_window = [item for item in candidates if win_start <= item[0] <= win_end]
+        pool = in_window if in_window else candidates
+    else:
+        pool = candidates
+
+    _pos, best_left, best_right = min(pool, key=lambda item: (abs(item[0] - mid), item[0]))
+    return best_left, best_right
+
+
+def _split_phoneme_recursive(text: str, max_phonemes: int) -> list[str]:
+    if len(text) <= max_phonemes:
+        return [text] if text else []
+
+    halves = (
+        _find_split_halves(text, _SENTENCE_PAUSE_RE, use_end=True, prefer_window=True)
+        or _find_split_halves(text, _CLAUSE_PAUSE_RE, use_end=True, prefer_window=True)
+        or _find_split_halves(text, _WHITESPACE_RUN_RE, use_end=False, prefer_window=False)
+    )
+    if halves is None:
+        mid = len(text) // 2
+        left = text[:mid].strip()
+        right = text[mid:].strip()
+        if not left or not right:
+            left = text[:mid]
+            right = text[mid:]
+        halves = (left, right)
+
+    left_text, right_text = halves
+    return [
+        *_split_phoneme_recursive(left_text, max_phonemes),
+        *_split_phoneme_recursive(right_text, max_phonemes),
+    ]
+
+
+def split_phoneme_segments(
+    phonemes: str,
+    max_phonemes: int = KOKORO_MAX_PHONEMES,
+) -> list[str]:
+    """Defensively split a phoneme string into segments of at most ``max_phonemes`` chars."""
+    if isinstance(max_phonemes, bool) or max_phonemes < 1:
+        raise ValueError(f"max_phonemes must be >= 1, got {max_phonemes!r}")
+
+    cleaned = _COLLAPSE_WS_RE.sub(" ", phonemes).strip()
+    if not cleaned:
+        return []
+    return _split_phoneme_recursive(cleaned, max_phonemes)
+
+
+class KokoroEngine:
+    """Lazy-loading Kokoro-82M ONNX synthesis backend with misaki[en] G2P."""
+
+    def __init__(
+        self,
+        models_dir: Path | None = None,
+        *,
+        kokoro_factory: Callable[[Path, Path], Any] | None = None,
+        g2p_factory: Callable[[bool], Any] | None = None,
+        http_client_factory: Callable[[], httpx.Client] | None = None,
+    ) -> None:
+        self.models_dir = (
+            Path(models_dir) if models_dir is not None else AppConfig.from_env().models_dir
+        )
+        self._kokoro_factory = kokoro_factory
+        self._g2p_factory = g2p_factory
+        self._http_client_factory = http_client_factory
+
+        self._kokoro: Any | None = None
+        self._g2p_instances: dict[bool, Any] = {}
+        self._load_lock = threading.Lock()
+        self._g2p_lock = threading.Lock()
+        self._download_lock = threading.Lock()
+        self._downloading = False
+        self._initializing = False
+        self._last_download_error: str | None = None
+
+    @property
+    def model_path(self) -> Path:
+        """Expected path to ``kokoro-v1.0.onnx``."""
+        return self.models_dir / MODEL_FILENAME
+
+    @property
+    def voices_path(self) -> Path:
+        """Expected path to ``voices-v1.0.bin``."""
+        return self.models_dir / VOICES_FILENAME
+
+    @property
+    def last_download_error(self) -> str | None:
+        """Most recent model download failure message, if any."""
+        return self._last_download_error
+
+    def models_present(self) -> bool:
+        """Return True iff both model and voices files exist and are non-empty."""
+        return (
+            self.model_path.is_file()
+            and self.model_path.stat().st_size > 0
+            and self.voices_path.is_file()
+            and self.voices_path.stat().st_size > 0
+        )
+
+    def model_status(self) -> ModelStatus:
+        """Report model readiness without auto-downloading or loading weights."""
+        if self._downloading or self._initializing:
+            return "loading"
+        if self.models_present():
+            return "ready"
+        return "missing_model"
+
+    def list_voices(self) -> list[VoiceInfo]:
+        """Return curated English voices, filtered by loaded voices when initialized."""
+        if self._kokoro is None:
+            return list(CURATED_ENGLISH_VOICES)
+        loaded_voices = set(self._kokoro.get_voices())
+        return [voice for voice in CURATED_ENGLISH_VOICES if voice.id in loaded_voices]
+
+    def _get_g2p(self, british: bool) -> Any:
+        cached = self._g2p_instances.get(british)
+        if cached is not None:
+            return cached
+
+        with self._g2p_lock:
+            cached = self._g2p_instances.get(british)
+            if cached is not None:
+                return cached
+            if self._g2p_factory is not None:
+                g2p = self._g2p_factory(british)
+            else:
+                configure_espeak_wrapper()
+                from misaki import en, espeak
+
+                fallback = espeak.EspeakFallback(british=british)
+                g2p = en.G2P(trf=False, british=british, fallback=fallback)
+            self._g2p_instances[british] = g2p
+            return g2p
+
+    def phonemize(
+        self,
+        text: str,
+        *,
+        voice: str = DEFAULT_VOICE,
+        british: bool | None = None,
+    ) -> str:
+        """Convert normalized English text into a Kokoro phoneme string."""
+        if not is_playable(text):
+            raise InvalidSpeechTextError(
+                "Speech text must contain at least one alphanumeric character"
+            )
+
+        use_british = is_british_voice(voice) if british is None else british
+        g2p = self._get_g2p(use_british)
+        raw = g2p(text)
+        phonemes = raw[0] if isinstance(raw, tuple) else raw
+        return _COLLAPSE_WS_RE.sub(" ", str(phonemes or "")).strip()
+
+    def _ensure_loaded(self) -> Any:
+        if self._kokoro is not None:
+            return self._kokoro
+
+        with self._load_lock:
+            if self._kokoro is not None:
+                return self._kokoro
+            if not self.models_present():
+                raise ModelNotReadyError(
+                    f"Kokoro model files not found in {self.models_dir}. "
+                    "Run `uv run python -m midnight_radio.tts.kokoro --download` "
+                    "or POST /api/models/download first."
+                )
+
+            self._initializing = True
+            try:
+                if self._kokoro_factory is not None:
+                    kokoro = self._kokoro_factory(self.model_path, self.voices_path)
+                else:
+                    configure_espeak_wrapper()
+                    from kokoro_onnx import Kokoro
+
+                    kokoro = Kokoro(str(self.model_path), str(self.voices_path))
+                self._kokoro = kokoro
+                return kokoro
+            finally:
+                self._initializing = False
+
+    def synthesize(self, text: str, voice: str, speed: float) -> tuple[bytes, int]:
+        """Synthesize normalized text into in-memory WAV bytes and sample rate."""
+        if not is_playable(text):
+            raise InvalidSpeechTextError(
+                "Speech text must contain at least one alphanumeric character"
+            )
+        validated_speed = validate_speed(speed)
+
+        cleaned_voice = voice.strip()
+        if not cleaned_voice:
+            raise InvalidVoiceError("Voice ID must not be empty")
+        known_ids = {item.id for item in self.list_voices()}
+        if cleaned_voice not in known_ids:
+            raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
+
+        kokoro = self._ensure_loaded()
+        loaded_ids = set(kokoro.get_voices())
+        if cleaned_voice not in loaded_ids:
+            raise InvalidVoiceError(
+                f"Voice {cleaned_voice!r} is not present in {self.voices_path}"
+            )
+
+        phonemes = self.phonemize(text, voice=cleaned_voice)
+        segments = split_phoneme_segments(phonemes, max_phonemes=KOKORO_MAX_PHONEMES)
+        if not segments:
+            raise InvalidSpeechTextError("Speech text produced no synthesizable phonemes")
+
+        pcm_parts: list[np.ndarray] = []
+        sample_rate = KOKORO_SAMPLE_RATE
+        for idx, segment in enumerate(segments):
+            samples, seg_sr = kokoro.create(
+                segment,
+                voice=cleaned_voice,
+                speed=validated_speed,
+                is_phonemes=True,
+            )
+            seg_rate = int(seg_sr)
+            if idx == 0:
+                sample_rate = seg_rate
+            elif seg_rate != sample_rate:
+                raise RuntimeError(
+                    f"Inconsistent Kokoro segment sample rate: {seg_rate} != {sample_rate}"
+                )
+            pcm_parts.append(np.asarray(samples, dtype=np.float32).reshape(-1))
+
+        combined_pcm = pcm_parts[0] if len(pcm_parts) == 1 else np.concatenate(pcm_parts)
+        return pcm_to_wav_bytes(combined_pcm, sample_rate), sample_rate
+
+    def download_models(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 60.0,
+        progress_callback: Callable[[str, int, int | None], None] | None = None,
+    ) -> tuple[Path, Path]:
+        """Download model weights atomically via ``*.tmp`` + ``os.replace`` under a lock."""
+        with self._download_lock:
+            if not force and self.models_present():
+                return (self.model_path, self.voices_path)
+
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            self._downloading = True
+            self._last_download_error = None
+            try:
+                client = (
+                    self._http_client_factory()
+                    if self._http_client_factory is not None
+                    else httpx.Client(
+                        follow_redirects=True,
+                        timeout=httpx.Timeout(timeout, connect=15.0),
+                    )
+                )
+                with client:
+                    for filename, url in MODEL_FILES:
+                        dest = self.models_dir / filename
+                        if not force and dest.is_file() and dest.stat().st_size > 0:
+                            continue
+                        self._download_single_file(
+                            client,
+                            filename=filename,
+                            url=url,
+                            dest=dest,
+                            progress_callback=progress_callback,
+                        )
+                return (self.model_path, self.voices_path)
+            except Exception as exc:
+                self._last_download_error = str(exc)
+                raise
+            finally:
+                self._downloading = False
+
+    def _download_single_file(
+        self,
+        client: httpx.Client,
+        *,
+        filename: str,
+        url: str,
+        dest: Path,
+        progress_callback: Callable[[str, int, int | None], None] | None,
+    ) -> None:
+        tmp_path = self.models_dir / f"{filename}.tmp"
+        try:
+            bytes_written = 0
+            expected_size: int | None = None
+            with client.stream("GET", url) as response:
+                response.raise_for_status()
+                raw_len = response.headers.get("content-length")
+                if raw_len is not None and raw_len.strip().isdigit():
+                    expected_size = int(raw_len.strip())
+
+                with tmp_path.open("wb") as handle:
+                    for chunk in response.iter_bytes(chunk_size=1024 * 256):
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        bytes_written += len(chunk)
+                        if progress_callback is not None:
+                            progress_callback(filename, bytes_written, expected_size)
+                    handle.flush()
+
+            if bytes_written <= 0:
+                raise RuntimeError(f"Downloaded empty response for {filename}")
+            if expected_size is not None and bytes_written != expected_size:
+                raise RuntimeError(
+                    f"Incomplete download for {filename}: "
+                    f"expected {expected_size} bytes, received {bytes_written}"
+                )
+            os.replace(tmp_path, dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="midnight_radio.tts.kokoro",
+        description="Manage Kokoro-82M ONNX model weights for Midnight Radio.",
+    )
+    parser.add_argument(
+        "--download",
+        action="store_true",
+        help="Download kokoro-v1.0.onnx and voices-v1.0.bin from model-files-v1.1",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download model weights even if already present",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Print current model readiness and target directory",
+    )
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Override target model directory (defaults to MIDNIGHT_MODEL_DIR or data/models)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI helper for checking or downloading Kokoro model weights."""
+    parser = _build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    engine = KokoroEngine(models_dir=args.model_dir)
+
+    if args.download:
+        last_reported: dict[str, int] = {}
+
+        def _report(name: str, received: int, total: int | None) -> None:
+            mb = received / (1024 * 1024)
+            prev_mb = last_reported.get(name, -1)
+            cur_bucket = int(mb // 25)
+            if cur_bucket != prev_mb or (total is not None and received >= total):
+                last_reported[name] = cur_bucket
+                if total:
+                    pct = (received / total) * 100.0
+                    total_mb = total / (1024 * 1024)
+                    print(
+                        f"Downloading {name}: {mb:.1f}/{total_mb:.1f} MiB ({pct:.0f}%)",
+                        flush=True,
+                    )
+                else:
+                    print(f"Downloading {name}: {mb:.1f} MiB", flush=True)
+
+        print(f"Target model directory: {engine.models_dir}", flush=True)
+        try:
+            model_path, voices_path = engine.download_models(
+                force=args.force,
+                progress_callback=_report,
+            )
+        except Exception as exc:
+            print(f"Model download failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Ready: {model_path} and {voices_path}")
+        return 0
+
+    if args.status:
+        print(f"status={engine.model_status()} models_dir={engine.models_dir}")
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

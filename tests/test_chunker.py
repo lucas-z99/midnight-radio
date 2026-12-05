@@ -705,15 +705,82 @@ def test_bench_parsers_hooks_and_cli(
     assert len(with_samples[0].audio_stats.sample_paths) == 2
     assert all(Path(p).is_file() for p in with_samples[0].audio_stats.sample_paths)
 
-    # CLI execution: text mode with optional Phase 3 flag note
-    exit_code = bench_main(
-        [str(epub_path), "--config", "140:200", "--config", "350:450", "--phonemes"]
+    # CLI execution: Phase 3 phoneme & audio hooks wired cleanly via _build_kokoro_hooks
+    hook_calls: list[dict[str, object]] = []
+
+    def _fake_build_kokoro_hooks(
+        *,
+        enable_phonemes: bool,
+        enable_audio: bool,
+        voice: str,
+        model_dir: Path | None,
+    ) -> tuple[object | None, object | None]:
+        hook_calls.append(
+            {
+                "enable_phonemes": enable_phonemes,
+                "enable_audio": enable_audio,
+                "voice": voice,
+                "model_dir": model_dir,
+            }
+        )
+        return (
+            fake_phonemes if enable_phonemes else None,
+            fake_synth if enable_audio else None,
+        )
+
+    import midnight_radio.chunker.bench as bench_module
+
+    orig_builder = bench_module._build_kokoro_hooks
+    bench_module._build_kokoro_hooks = _fake_build_kokoro_hooks  # type: ignore[assignment]
+    try:
+        exit_code = bench_main(
+            [
+                str(epub_path),
+                "--config",
+                "140:200",
+                "--config",
+                "350:450",
+                "--phonemes",
+                "--audio-samples",
+                "2",
+                "--voice",
+                "bf_emma",
+                "--speed",
+                "1.15",
+            ]
+        )
+        assert exit_code == 0
+        captured = capsys.readouterr()
+        assert "Bench Test Book" in captured.out
+        assert "140:200" in captured.out
+        assert "Phonemes mean/p95/max" in captured.out
+        assert "Audio mean/p95 ms" in captured.out
+        assert hook_calls == [
+            {
+                "enable_phonemes": True,
+                "enable_audio": True,
+                "voice": "bf_emma",
+                "model_dir": None,
+            }
+        ]
+    finally:
+        bench_module._build_kokoro_hooks = orig_builder  # type: ignore[assignment]
+
+    # Invalid CLI speed / missing model directory failures return non-zero exit codes
+    assert bench_main([str(epub_path), "--speed", "3.0"]) == 2
+    assert bench_main([str(epub_path), "--sample-dir", str(sample_dir)]) == 2
+    assert (
+        bench_main(
+            [
+                str(epub_path),
+                "--audio-samples",
+                "1",
+                "--model-dir",
+                str(tmp_path / "missing_models"),
+            ]
+        )
+        == 1
     )
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    assert "Bench Test Book" in captured.out
-    assert "140:200" in captured.out
-    assert "Phase 3" in captured.err
 
     # CLI execution: JSON mode on selected chapter
     json_code = bench_main(

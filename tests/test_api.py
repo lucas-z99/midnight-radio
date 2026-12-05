@@ -1,0 +1,429 @@
+"""FastAPI integration tests using FakeTTSEngine and temporary SQLite/EPUB storage."""
+
+from __future__ import annotations
+
+import io
+import threading
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ebooklib import epub
+from fastapi import Request
+from fastapi.testclient import TestClient
+
+from midnight_radio.config import AppConfig
+from midnight_radio.main import create_app
+from midnight_radio.tts import (
+    CURATED_ENGLISH_VOICES,
+    InvalidVoiceError,
+    ModelNotReadyError,
+    ModelStatus,
+    VoiceInfo,
+    pcm_to_wav_bytes,
+)
+
+
+def _build_sample_epub_bytes(*, title: str = "Midnight API Book") -> bytes:
+    book = epub.EpubBook()
+    book.set_identifier(f"id-{title}")
+    book.set_title(title)
+    book.set_language("en")
+    book.add_author("Test Author")
+
+    ch0 = epub.EpubHtml(title="One", file_name="ch0.xhtml", lang="en")
+    ch0.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h1>Chapter One</h1>"
+        "<p>First short sentence. Second sentence is longer for runtime chunking tests. "
+        "Third sentence completes the opening paragraph.</p>"
+        "<p>* * *</p>"
+        "<p>After the visual divider comes the closing line.</p>"
+        "</body></html>"
+    )
+    ch1 = epub.EpubHtml(title="Two", file_name="ch1.xhtml", lang="en")
+    ch1.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body><h1>Chapter Two</h1><p>Second chapter text.</p></body>"
+        "</html>"
+    )
+    book.add_item(ch0)
+    book.add_item(ch1)
+    book.toc = (
+        epub.Link("ch0.xhtml", "Chapter One", "c0"),
+        epub.Link("ch1.xhtml", "Chapter Two", "c1"),
+    )
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", ch0, ch1]
+
+    buf = io.BytesIO()
+    epub.write_epub(buf, book, options={"raise_exceptions": True})
+    return buf.getvalue()
+
+
+class FakeTTSEngine:
+    """Fast in-memory TTSEngine with optional missing-model lifecycle for API tests."""
+
+    def __init__(self, *, ready: bool = True) -> None:
+        self.ready = ready
+        self.calls: list[tuple[str, str, float]] = []
+        self.download_calls = 0
+        self.download_gate = threading.Event()
+        self.download_started = threading.Event()
+        if ready:
+            self.download_gate.set()
+
+    def model_status(self) -> ModelStatus:
+        return "ready" if self.ready else "missing_model"
+
+    def download_models(self, *, force: bool = False) -> tuple[str, str]:
+        self.download_calls += 1
+        self.download_started.set()
+        self.download_gate.wait(timeout=5.0)
+        self.ready = True
+        return ("fake.onnx", "fake.bin")
+
+    def list_voices(self) -> list[VoiceInfo]:
+        return list(CURATED_ENGLISH_VOICES[:4])
+
+    def synthesize(self, text: str, voice: str, speed: float) -> tuple[bytes, int]:
+        if not self.ready:
+            raise ModelNotReadyError("Model weights are not downloaded")
+        if voice not in {v.id for v in self.list_voices()}:
+            raise InvalidVoiceError(f"Unknown voice {voice!r}")
+        self.calls.append((text, voice, speed))
+        pcm = np.linspace(-0.25, 0.25, num=240, dtype=np.float32)
+        return pcm_to_wav_bytes(pcm, 24_000), 24_000
+
+
+def _make_test_app(
+    tmp_path: Path,
+    *,
+    ready: bool = True,
+    static_dir: Path | None = None,
+) -> tuple[TestClient, FakeTTSEngine, AppConfig]:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    engine = FakeTTSEngine(ready=ready)
+    resolved_static = static_dir or (tmp_path / "empty_web")
+    app = create_app(cfg, engine=engine, static_dir=resolved_static)
+    return TestClient(app), engine, cfg
+
+
+def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
+    client, _engine, _cfg = _make_test_app(tmp_path)
+    with client:
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "text/html" in root_resp.headers["content-type"]
+        assert "Midnight Radio" in root_resp.text
+
+        missing_static = client.get("/static/missing.js")
+        assert missing_static.status_code == 404
+
+    # Custom static_dir with index.html and static asset is served directly
+    web_dir = tmp_path / "web"
+    web_dir.mkdir()
+    (web_dir / "index.html").write_text("<html><body>Custom Index</body></html>", encoding="utf-8")
+    (web_dir / "app.css").write_text("body { color: #eee; }", encoding="utf-8")
+
+    custom_client, _e2, _c2 = _make_test_app(tmp_path / "c2", static_dir=web_dir)
+    with custom_client:
+        idx_resp = custom_client.get("/")
+        assert idx_resp.status_code == 200
+        assert "Custom Index" in idx_resp.text
+
+        css_resp = custom_client.get("/static/app.css")
+        assert css_resp.status_code == 200
+        assert "color: #eee" in css_resp.text
+
+
+def test_health_voices_and_model_download_lifecycle(tmp_path: Path) -> None:
+    client, engine, _cfg = _make_test_app(tmp_path, ready=False)
+    with client:
+        # Voices remain available even when model weights are missing
+        voices_resp = client.get("/api/voices")
+        assert voices_resp.status_code == 200
+        voices = voices_resp.json()
+        assert len(voices) == 4
+        assert voices[0]["id"] == "af_heart"
+
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json() == {"status": "missing_model", "error": None}
+
+        # Trigger background download while gate keeps it in loading state
+        dl_resp = client.post("/api/models/download")
+        assert dl_resp.status_code == 202
+        assert dl_resp.json()["status"] == "loading"
+        assert dl_resp.json()["started"] is True
+
+        # Second download call joins without starting a duplicate download
+        dl_join = client.post("/api/models/download")
+        assert dl_join.status_code == 202
+        assert dl_join.json()["status"] == "loading"
+        assert dl_join.json()["started"] is False
+
+        assert engine.download_started.wait(timeout=2.0)
+        engine.download_gate.set()
+
+        # Poll briefly until background task finishes
+        for _ in range(50):
+            if client.get("/api/health").json()["status"] == "ready":
+                break
+        assert client.get("/api/health").json() == {"status": "ready", "error": None}
+        assert engine.download_calls == 1
+
+        already_ready = client.post("/api/models/download")
+        assert already_ready.status_code == 200
+        assert already_ready.json() == {"status": "ready", "started": False, "error": None}
+
+
+def test_books_crud_chunking_progress_and_delete(tmp_path: Path) -> None:
+    client, _engine, cfg = _make_test_app(tmp_path)
+    epub_bytes = _build_sample_epub_bytes()
+
+    with client:
+        assert client.get("/api/books").json() == []
+
+        # Reject invalid uploads cleanly without leaving temp files
+        bad_ext = client.post(
+            "/api/books",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert bad_ext.status_code == 400
+
+        empty_upload = client.post(
+            "/api/books",
+            files={"file": ("empty.epub", b"", "application/epub+zip")},
+        )
+        assert empty_upload.status_code == 400
+
+        corrupt_upload = client.post(
+            "/api/books",
+            files={"file": ("corrupt.epub", b"not-a-zip", "application/epub+zip")},
+        )
+        assert corrupt_upload.status_code == 400
+        assert list(cfg.books_dir.glob("*")) == []
+
+        # Create new book -> 201 Created
+        created = client.post(
+            "/api/books",
+            files={"file": ("sample.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert created.status_code == 201
+        created_body = created.json()
+        assert created_body["already_exists"] is False
+        book = created_body["book"]
+        book_id = book["id"]
+        assert book["title"] == "Midnight API Book"
+        assert book["chapter_count"] == 2
+        assert (cfg.books_dir / f"{book_id}.epub").is_file()
+
+        # Re-upload identical EPUB -> idempotent 200 OK with no extra files
+        dup = client.post(
+            "/api/books",
+            files={"file": ("duplicate.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert dup.status_code == 200
+        assert dup.json()["already_exists"] is True
+        assert dup.json()["book"]["id"] == book_id
+        assert len(list(cfg.books_dir.glob("*.epub"))) == 1
+
+        # Book detail & TOC
+        detail = client.get(f"/api/books/{book_id}")
+        assert detail.status_code == 200
+        detail_json = detail.json()
+        assert detail_json["book"]["id"] == book_id
+        assert len(detail_json["chapters"]) == 2
+        assert detail_json["reading_state"] is None
+        assert detail_json["chunker_config"] == {"target_chars": 350, "max_chars": 450}
+        assert client.get("/api/books/missing-id").status_code == 404
+
+        # Dynamic chapter chunking with default & runtime overrides
+        default_chunks = client.get(f"/api/books/{book_id}/chapters/0").json()
+        small_chunks = client.get(
+            f"/api/books/{book_id}/chapters/0",
+            params={"target_chars": 40, "max_chars": 60},
+        ).json()
+        assert len(small_chunks) > len(default_chunks)
+        assert any(chunk["playable"] is False for chunk in default_chunks)
+        assert all("tts_text" not in chunk for chunk in default_chunks)
+
+        bad_cfg = client.get(
+            f"/api/books/{book_id}/chapters/0",
+            params={"target_chars": 300, "max_chars": 100},
+        )
+        assert bad_cfg.status_code == 400
+        assert client.get(f"/api/books/{book_id}/chapters/99").status_code == 404
+
+        # Progress persistence & validation
+        progress_resp = client.put(
+            f"/api/books/{book_id}/progress",
+            json={
+                "chapter_index": 1,
+                "paragraph_index": 0,
+                "char_offset": 4,
+                "voice": "af_alloy",
+                "speed": 1.25,
+            },
+        )
+        assert progress_resp.status_code == 200
+        assert progress_resp.json()["chapter_index"] == 1
+        assert progress_resp.json()["voice"] == "af_alloy"
+
+        listed = client.get("/api/books").json()
+        assert len(listed) == 1
+        assert listed[0]["reading_state"]["char_offset"] == 4
+
+        assert (
+            client.put(
+                f"/api/books/{book_id}/progress",
+                json={
+                    "chapter_index": 5,
+                    "paragraph_index": 0,
+                    "char_offset": 0,
+                    "voice": "af_heart",
+                    "speed": 1.0,
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                "/api/books/missing-id/progress",
+                json={
+                    "chapter_index": 0,
+                    "paragraph_index": 0,
+                    "char_offset": 0,
+                    "voice": "af_heart",
+                    "speed": 1.0,
+                },
+            ).status_code
+            == 404
+        )
+        assert (
+            client.put(
+                f"/api/books/{book_id}/progress",
+                json={
+                    "chapter_index": 0,
+                    "paragraph_index": 0,
+                    "char_offset": 0,
+                    "voice": "   ",
+                    "speed": 1.0,
+                },
+            ).status_code
+            == 422
+        )
+
+        # Delete book cascades and unlinks stored EPUB
+        del_resp = client.delete(f"/api/books/{book_id}")
+        assert del_resp.status_code == 204
+        assert not (cfg.books_dir / f"{book_id}.epub").exists()
+        assert client.get(f"/api/books/{book_id}").status_code == 404
+        assert client.delete(f"/api/books/{book_id}").status_code == 404
+
+
+def test_audio_endpoint_caching_validation_disconnect_and_zero_disk_wavs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, engine, _cfg = _make_test_app(tmp_path, ready=True)
+    epub_bytes = _build_sample_epub_bytes()
+
+    with client:
+        book_id = client.post(
+            "/api/books",
+            files={"file": ("sample.epub", epub_bytes, "application/epub+zip")},
+        ).json()["book"]["id"]
+
+        chunks = client.get(f"/api/books/{book_id}/chapters/0").json()
+        playable_seq = next(c["seq"] for c in chunks if c["playable"])
+        divider_seq = next(c["seq"] for c in chunks if not c["playable"])
+
+        # Playable chunk returns WAV in memory with Cache-Control: no-store
+        audio_resp = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{playable_seq}/audio",
+            params={"voice": "af_heart", "speed": 1.15},
+        )
+        assert audio_resp.status_code == 200
+        assert audio_resp.headers["content-type"].startswith("audio/wav")
+        assert audio_resp.headers["cache-control"] == "no-store"
+        assert audio_resp.headers["x-sample-rate"] == "24000"
+        with wave.open(io.BytesIO(audio_resp.content), "rb") as wav_file:
+            assert wav_file.getframerate() == 24_000
+            assert wav_file.getnframes() == 240
+        assert len(engine.calls) == 1
+
+        # Second identical request hits LRU cache without invoking engine again
+        cached_resp = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{playable_seq}/audio",
+            params={"voice": "af_heart", "speed": 1.15},
+        )
+        assert cached_resp.status_code == 200
+        assert cached_resp.content == audio_resp.content
+        assert len(engine.calls) == 1
+
+        # Non-playable divider chunk returns 400 and never hits TTS engine
+        divider_resp = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{divider_seq}/audio"
+        )
+        assert divider_resp.status_code == 400
+        assert len(engine.calls) == 1
+
+        # Bad parameters and missing targets
+        assert (
+            client.get(
+                f"/api/books/{book_id}/chapters/0/chunks/{playable_seq}/audio",
+                params={"speed": 3.0},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/books/{book_id}/chapters/0/chunks/{playable_seq}/audio",
+                params={"voice": "zz_missing"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                f"/api/books/{book_id}/chapters/0/chunks/999/audio"
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                "/api/books/missing/chapters/0/chunks/0/audio"
+            ).status_code
+            == 404
+        )
+
+        # Disconnect guard: uncached chunk aborts with 499 without hitting engine
+        async def _always_disconnected(self: Request) -> bool:
+            return True
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Request, "is_disconnected", _always_disconnected)
+            disc_resp = client.get(
+                f"/api/books/{book_id}/chapters/1/chunks/0/audio",
+                params={"voice": "af_heart", "speed": 1.0},
+            )
+            assert disc_resp.status_code == 499
+            assert len(engine.calls) == 1
+
+    # Missing model returns 503 without auto-downloading
+    missing_client, missing_engine, _mcfg = _make_test_app(tmp_path / "m2", ready=False)
+    with missing_client:
+        b2 = missing_client.post(
+            "/api/books",
+            files={"file": ("sample.epub", epub_bytes, "application/epub+zip")},
+        ).json()["book"]["id"]
+        not_ready = missing_client.get(f"/api/books/{b2}/chapters/0/chunks/0/audio")
+        assert not_ready.status_code == 503
+        assert missing_engine.download_calls == 0
+
+    # Zero audio files written anywhere on disk
+    assert list(tmp_path.rglob("*.wav")) == []

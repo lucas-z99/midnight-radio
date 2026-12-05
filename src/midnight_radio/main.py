@@ -1,0 +1,426 @@
+"""FastAPI application factory and HTTP API endpoints for Midnight Radio."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from midnight_radio.chunker import chunk_chapter
+from midnight_radio.config import MAX_SPEED, MIN_SPEED, AppConfig
+from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
+from midnight_radio.parsers import BookParseError, BookParser, EpubParser
+from midnight_radio.storage import BookNotFoundError, LibraryStore
+from midnight_radio.tts import (
+    InvalidSpeechTextError,
+    InvalidSpeedError,
+    InvalidVoiceError,
+    KokoroEngine,
+    ModelNotReadyError,
+    SynthesisCancelledError,
+    TTSEngine,
+    TTSService,
+    validate_speed,
+)
+
+_PLACEHOLDER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Midnight Radio</title>
+</head>
+<body>
+  <main>
+    <h1>Midnight Radio</h1>
+    <p>TTS API server is running. Web UI assets will live in <code>/static</code>.</p>
+  </main>
+</body>
+</html>
+"""
+
+_UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+
+
+class _OptionalStaticFiles(StaticFiles):
+    """StaticFiles mount that serves 404 cleanly if the web directory does not exist yet."""
+
+    async def check_config(self) -> None:
+        return
+
+
+class ProgressUpdateRequest(BaseModel):
+    """Request payload for saving offset-stable reading progress."""
+
+    chapter_index: int = Field(ge=0)
+    paragraph_index: int = Field(ge=0)
+    char_offset: int = Field(ge=0)
+    voice: str = Field(min_length=1)
+    speed: float = Field(ge=MIN_SPEED, le=MAX_SPEED)
+
+    @field_validator("voice")
+    @classmethod
+    def _validate_voice(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("voice must not be empty")
+        return cleaned
+
+    @field_validator("speed")
+    @classmethod
+    def _validate_speed(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("speed must be a finite number")
+        return float(value)
+
+
+def _book_to_dict(book: BookRecord) -> dict[str, Any]:
+    return {
+        "id": book.id,
+        "title": book.title,
+        "author": book.author,
+        "file_hash": book.file_hash,
+        "chapter_count": book.chapter_count,
+        "created_at": book.created_at,
+    }
+
+
+def _chapter_summary_to_dict(summary: ChapterSummary) -> dict[str, Any]:
+    return {
+        "chapter_index": summary.chapter_index,
+        "title": summary.title,
+        "paragraph_count": summary.paragraph_count,
+    }
+
+
+def _reading_state_to_dict(state: ReadingState) -> dict[str, Any]:
+    return {
+        "book_id": state.book_id,
+        "chapter_index": state.chapter_index,
+        "paragraph_index": state.paragraph_index,
+        "char_offset": state.char_offset,
+        "voice": state.voice,
+        "speed": state.speed,
+        "updated_at": state.updated_at,
+    }
+
+
+def _get_store(app: FastAPI) -> LibraryStore:
+    existing = getattr(app.state, "store", None)
+    if existing is not None:
+        return existing
+    cfg: AppConfig = app.state.config
+    cfg.ensure_dirs()
+    created = LibraryStore(cfg.db_path)
+    app.state.store = created
+    return created
+
+
+def create_app(
+    config: AppConfig | None = None,
+    *,
+    store: LibraryStore | None = None,
+    parser: BookParser | None = None,
+    engine: TTSEngine | None = None,
+    tts_service: TTSService | None = None,
+    static_dir: Path | None = None,
+) -> FastAPI:
+    """Construct and wire the FastAPI application without eager disk writes on import."""
+    resolved_config = config or AppConfig.from_env()
+    resolved_parser: BookParser = parser or EpubParser()
+    if tts_service is not None:
+        resolved_tts_service = tts_service
+    else:
+        resolved_engine = engine or KokoroEngine(models_dir=resolved_config.models_dir)
+        resolved_tts_service = TTSService(
+            resolved_engine,
+            cache_size=resolved_config.audio_cache_size,
+        )
+    resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        resolved_config.ensure_dirs()
+        _get_store(application)
+        try:
+            yield
+        finally:
+            await resolved_tts_service.shutdown()
+
+    app = FastAPI(title="Midnight Radio", version="0.1.0", lifespan=lifespan)
+    app.state.config = resolved_config
+    app.state.store = store
+    app.state.parser = resolved_parser
+    app.state.tts_service = resolved_tts_service
+    app.state.static_dir = resolved_static_dir
+
+    app.mount(
+        "/static",
+        _OptionalStaticFiles(directory=str(resolved_static_dir), check_dir=False),
+        name="static",
+    )
+
+    @app.get("/", response_model=None)
+    async def get_root() -> Response:
+        index_path = resolved_static_dir / "index.html"
+        if index_path.is_file():
+            return FileResponse(index_path)
+        return HTMLResponse(_PLACEHOLDER_HTML)
+
+    @app.get("/api/health")
+    async def get_health() -> dict[str, Any]:
+        return resolved_tts_service.health_info()
+
+    @app.post("/api/models/download")
+    async def post_models_download() -> JSONResponse:
+        result = await resolved_tts_service.start_model_download()
+        status_code = 200 if result["status"] == "ready" else 202
+        return JSONResponse(content=result, status_code=status_code)
+
+    @app.get("/api/voices")
+    async def get_voices() -> list[dict[str, str]]:
+        return [voice.to_dict() for voice in resolved_tts_service.list_voices()]
+
+    @app.get("/api/books")
+    async def get_books() -> list[dict[str, Any]]:
+        library = _get_store(app)
+        return [
+            {
+                **_book_to_dict(entry.book),
+                "reading_state": (
+                    _reading_state_to_dict(entry.reading_state)
+                    if entry.reading_state is not None
+                    else None
+                ),
+            }
+            for entry in library.list_books()
+        ]
+
+    @app.post("/api/books")
+    async def post_book(file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+        if file.filename and Path(file.filename).suffix.lower() != ".epub":
+            await file.close()
+            raise HTTPException(status_code=400, detail="Uploaded file must have a .epub extension")
+
+        library = _get_store(app)
+        resolved_config.books_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = resolved_config.books_dir / f".upload-{uuid.uuid4().hex}.epub.tmp"
+
+        try:
+            total_bytes = 0
+            with tmp_path.open("wb") as out_file:
+                while chunk := await file.read(_UPLOAD_READ_CHUNK_BYTES):
+                    total_bytes += len(chunk)
+                    out_file.write(chunk)
+                out_file.flush()
+        finally:
+            await file.close()
+
+        if total_bytes == 0:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded EPUB file is empty")
+
+        try:
+            parsed = await asyncio.to_thread(resolved_parser.parse, tmp_path)
+        except BookParseError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        existing = library.get_book_by_hash(parsed.file_hash)
+        if existing is not None:
+            tmp_path.unlink(missing_ok=True)
+            return JSONResponse(
+                status_code=200,
+                content={"book": _book_to_dict(existing), "already_exists": True},
+            )
+
+        book_id = uuid.uuid4().hex
+        dest_path = resolved_config.books_dir / f"{book_id}.epub"
+        try:
+            os.replace(tmp_path, dest_path)
+            save_result = library.save_book(parsed, epub_path=dest_path, book_id=book_id)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            dest_path.unlink(missing_ok=True)
+            raise
+
+        if save_result.already_exists:
+            dest_path.unlink(missing_ok=True)
+            return JSONResponse(
+                status_code=200,
+                content={"book": _book_to_dict(save_result.book), "already_exists": True},
+            )
+
+        return JSONResponse(
+            status_code=201,
+            content={"book": _book_to_dict(save_result.book), "already_exists": False},
+        )
+
+    @app.delete("/api/books/{book_id}", status_code=204)
+    async def delete_book(book_id: str) -> Response:
+        library = _get_store(app)
+        deleted = library.delete_book(book_id, delete_file=True)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+        return Response(status_code=204)
+
+    @app.get("/api/books/{book_id}")
+    async def get_book_detail(book_id: str) -> dict[str, Any]:
+        library = _get_store(app)
+        book = library.get_book(book_id)
+        if book is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+        chapters = library.list_chapters(book_id)
+        reading_state = library.get_reading_state(book_id)
+        return {
+            "book": _book_to_dict(book),
+            "chapters": [_chapter_summary_to_dict(ch) for ch in chapters],
+            "reading_state": (
+                _reading_state_to_dict(reading_state) if reading_state is not None else None
+            ),
+            "chunker_config": resolved_config.chunker_config.to_dict(),
+        }
+
+    @app.get("/api/books/{book_id}/chapters/{chapter_index}")
+    async def get_chapter_chunks(
+        book_id: str,
+        chapter_index: int,
+        target_chars: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            chunker_cfg = resolved_config.chunker_config.with_overrides(
+                target_chars=target_chars,
+                max_chars=max_chars,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        library = _get_store(app)
+        if library.get_book(book_id) is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+        chapter = library.get_chapter(book_id, chapter_index)
+        if chapter is None:
+            raise HTTPException(status_code=404, detail="Chapter not found")
+
+        chunks = chunk_chapter(chapter.paragraphs, config=chunker_cfg)
+        return [chunk.to_api_dict() for chunk in chunks]
+
+    @app.put("/api/books/{book_id}/progress")
+    async def put_book_progress(
+        book_id: str,
+        payload: ProgressUpdateRequest,
+    ) -> dict[str, Any]:
+        library = _get_store(app)
+        book = library.get_book(book_id)
+        if book is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+        if book.chapter_count > 0 and payload.chapter_index >= book.chapter_count:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"chapter_index {payload.chapter_index} out of range "
+                    f"for book with {book.chapter_count} chapter(s)"
+                ),
+            )
+
+        try:
+            state = library.upsert_reading_state(
+                book_id,
+                chapter_index=payload.chapter_index,
+                paragraph_index=payload.paragraph_index,
+                char_offset=payload.char_offset,
+                voice=payload.voice,
+                speed=payload.speed,
+            )
+        except BookNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return _reading_state_to_dict(state)
+
+    @app.get("/api/books/{book_id}/chapters/{chapter_index}/chunks/{seq}/audio")
+    async def get_chunk_audio(
+        request: Request,
+        book_id: str,
+        chapter_index: int,
+        seq: int,
+        voice: str | None = None,
+        speed: float | None = None,
+        target_chars: int | None = None,
+        max_chars: int | None = None,
+    ) -> Response:
+        try:
+            chunker_cfg = resolved_config.chunker_config.with_overrides(
+                target_chars=target_chars,
+                max_chars=max_chars,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved_voice = (voice if voice is not None else resolved_config.default_voice).strip()
+        if not resolved_voice:
+            raise HTTPException(status_code=400, detail="voice must not be empty")
+
+        raw_speed = resolved_config.default_speed if speed is None else speed
+        try:
+            resolved_speed = validate_speed(raw_speed)
+        except InvalidSpeedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        library = _get_store(app)
+        if library.get_book(book_id) is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+        chapter = library.get_chapter(book_id, chapter_index)
+        if chapter is None:
+            raise HTTPException(status_code=404, detail="Chapter not found")
+
+        chunks = chunk_chapter(chapter.paragraphs, config=chunker_cfg)
+        if seq < 0 or seq >= len(chunks):
+            raise HTTPException(status_code=404, detail="Chunk not found")
+
+        chunk = chunks[seq]
+        if not chunk.playable or not chunk.tts_text:
+            raise HTTPException(status_code=400, detail="Non-playable chunk cannot be synthesized")
+
+        try:
+            wav_bytes, sample_rate = await resolved_tts_service.synthesize(
+                chunk.tts_text,
+                resolved_voice,
+                resolved_speed,
+                is_cancelled=request.is_disconnected,
+            )
+        except SynthesisCancelledError:
+            return Response(status_code=499)
+        except ModelNotReadyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (InvalidVoiceError, InvalidSpeedError, InvalidSpeechTextError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Sample-Rate": str(sample_rate),
+            },
+        )
+
+    return app
+
+
+app = create_app()

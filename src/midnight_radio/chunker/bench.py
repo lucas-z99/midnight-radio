@@ -20,7 +20,7 @@ from midnight_radio.chunker.packer import (
     chunk_chapter_with_outliers,
     format_outlier_summary,
 )
-from midnight_radio.config import DEFAULT_SPEED, DEFAULT_VOICE
+from midnight_radio.config import DEFAULT_SPEED, DEFAULT_VOICE, MAX_SPEED, MIN_SPEED
 from midnight_radio.models import ParsedBook, ParsedChapter
 from midnight_radio.parsers import BookParseError, EpubParser
 
@@ -606,21 +606,80 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--phonemes",
         action="store_true",
-        help="Optional Phase 3 Kokoro G2P phoneme length hook (unavailable in Phase 2)",
+        help="Measure exact Kokoro phoneme lengths via misaki[en] G2P",
+    )
+    parser.add_argument(
+        "--phoneme-warn",
+        type=int,
+        default=KOKORO_PHONEME_WARN_THRESHOLD,
+        help=f"Flag chunks with phoneme counts >= N (default: {KOKORO_PHONEME_WARN_THRESHOLD})",
     )
     parser.add_argument(
         "--audio-samples",
         type=int,
         default=0,
-        help="Optional Phase 3 audio sample count (unavailable in Phase 2)",
+        help="Synthesize up to N playable chunks per config with Kokoro (0 skips audio)",
     )
     parser.add_argument(
         "--sample-dir",
         type=Path,
         default=None,
-        help="Optional directory for Phase 3 WAV samples",
+        help="Directory to write temporary WAV samples when --audio-samples > 0",
+    )
+    parser.add_argument(
+        "--voice",
+        type=str,
+        default=DEFAULT_VOICE,
+        help=f"Kokoro voice ID for --phonemes / --audio-samples (default: {DEFAULT_VOICE})",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=DEFAULT_SPEED,
+        help=(
+            f"Playback speed [{MIN_SPEED}-{MAX_SPEED}] for --audio-samples "
+            f"(default: {DEFAULT_SPEED})"
+        ),
+    )
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Override Kokoro model directory (defaults to MIDNIGHT_MODEL_DIR or data/models)",
     )
     return parser
+
+
+def _build_kokoro_hooks(
+    *,
+    enable_phonemes: bool,
+    enable_audio: bool,
+    voice: str,
+    model_dir: Path | None,
+) -> tuple[PhonemeCounter | None, AudioSynthesizer | None]:
+    if not enable_phonemes and not enable_audio:
+        return None, None
+
+    from midnight_radio.tts import InvalidVoiceError, KokoroEngine, ModelNotReadyError
+
+    engine = KokoroEngine(models_dir=model_dir)
+    cleaned_voice = voice.strip()
+    if not cleaned_voice or cleaned_voice not in {v.id for v in engine.list_voices()}:
+        raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
+
+    if enable_audio and not engine.models_present():
+        raise ModelNotReadyError(
+            f"Kokoro model files not found in {engine.models_dir}. "
+            "Run `uv run python -m midnight_radio.tts.kokoro --download` first."
+        )
+
+    phoneme_counter: PhonemeCounter | None = (
+        (lambda text: len(engine.phonemize(text, voice=cleaned_voice)))
+        if enable_phonemes
+        else None
+    )
+    synthesizer: AudioSynthesizer | None = engine.synthesize if enable_audio else None
+    return phoneme_counter, synthesizer
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -631,8 +690,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_outliers < 0:
         print("--max-outliers must be >= 0", file=sys.stderr)
         return 2
+    if args.phoneme_warn < 1:
+        print("--phoneme-warn must be >= 1", file=sys.stderr)
+        return 2
     if args.audio_samples < 0:
         print("--audio-samples must be >= 0", file=sys.stderr)
+        return 2
+    if args.sample_dir is not None and args.audio_samples == 0:
+        print("--sample-dir requires --audio-samples > 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.speed) or not (MIN_SPEED <= args.speed <= MAX_SPEED):
+        print(
+            f"--speed must be between {MIN_SPEED} and {MAX_SPEED}, got {args.speed!r}",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -661,17 +732,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Invalid --chapters: {exc}", file=sys.stderr)
         return 2
 
-    if args.phonemes or args.audio_samples > 0 or args.sample_dir is not None:
-        print(
-            "Note: Kokoro phoneme and audio synthesis hooks are optional until Phase 3; "
-            "running character, chunk, and outlier stats.",
-            file=sys.stderr,
+    from midnight_radio.tts import TTSError
+
+    try:
+        phoneme_counter, synthesizer = _build_kokoro_hooks(
+            enable_phonemes=args.phonemes,
+            enable_audio=args.audio_samples > 0,
+            voice=args.voice,
+            model_dir=args.model_dir,
         )
+    except (TTSError, RuntimeError) as exc:
+        print(f"Failed to initialize Kokoro hooks: {exc}", file=sys.stderr)
+        return 1
 
     results = benchmark_book(
         book,
         configs,
         chapter_indices=chapter_indices,
+        phoneme_counter=phoneme_counter,
+        phoneme_warn_threshold=args.phoneme_warn,
+        synthesizer=synthesizer,
+        voice=args.voice.strip(),
+        speed=args.speed,
+        audio_sample_limit=args.audio_samples,
+        sample_dir=args.sample_dir,
     )
 
     if args.as_json:
