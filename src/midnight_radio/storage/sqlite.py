@@ -1,0 +1,378 @@
+"""SQLite persistence for books, cleaned chapter paragraphs, and reading progress."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from midnight_radio.models import (
+    BookRecord,
+    BookSummary,
+    ChapterRecord,
+    ChapterSummary,
+    Paragraph,
+    ParsedBook,
+    ReadingState,
+    SaveBookResult,
+)
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS books (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    file_hash TEXT NOT NULL UNIQUE,
+    epub_path TEXT NOT NULL,
+    chapter_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chapters (
+    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    chapter_index INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    paragraphs_json TEXT NOT NULL,
+    PRIMARY KEY (book_id, chapter_index)
+);
+
+CREATE TABLE IF NOT EXISTS reading_state (
+    book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+    chapter_index INTEGER NOT NULL,
+    paragraph_index INTEGER NOT NULL,
+    char_offset INTEGER NOT NULL,
+    voice TEXT NOT NULL,
+    speed REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class BookNotFoundError(LookupError):
+    """Raised when attempting to update progress for a book that does not exist."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _row_to_book(row: sqlite3.Row) -> BookRecord:
+    return BookRecord(
+        id=str(row["id"]),
+        title=str(row["title"]),
+        author=str(row["author"]),
+        file_hash=str(row["file_hash"]),
+        epub_path=str(row["epub_path"]),
+        chapter_count=int(row["chapter_count"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_reading_state(row: sqlite3.Row, *, prefix: str = "") -> ReadingState:
+    return ReadingState(
+        book_id=str(row[f"{prefix}book_id"]),
+        chapter_index=int(row[f"{prefix}chapter_index"]),
+        paragraph_index=int(row[f"{prefix}paragraph_index"]),
+        char_offset=int(row[f"{prefix}char_offset"]),
+        voice=str(row[f"{prefix}voice"]),
+        speed=float(row[f"{prefix}speed"]),
+        updated_at=str(row[f"{prefix}updated_at"]),
+    )
+
+
+class LibraryStore:
+    """SQLite repository storing library books, cleaned chapters, and reading state."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._connection() as conn:
+            conn.executescript(_SCHEMA_SQL)
+
+    def save_book(
+        self,
+        parsed: ParsedBook,
+        *,
+        epub_path: Path | str,
+        book_id: str | None = None,
+    ) -> SaveBookResult:
+        """Persist a parsed book and its chapters idempotently by content hash."""
+        if book_id is not None and not book_id.strip():
+            raise ValueError("book_id must not be empty")
+
+        resolved_id = book_id or uuid.uuid4().hex
+        created_at = _utc_now_iso()
+        stored_path = str(epub_path)
+        chapter_count = len(parsed.chapters)
+
+        try:
+            with self._connection() as conn:
+                existing_row = conn.execute(
+                    "SELECT * FROM books WHERE file_hash = ?",
+                    (parsed.file_hash,),
+                ).fetchone()
+                if existing_row is not None:
+                    return SaveBookResult(book=_row_to_book(existing_row), already_exists=True)
+
+                conn.execute(
+                    """
+                    INSERT INTO books (
+                        id, title, author, file_hash, epub_path, chapter_count, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        resolved_id,
+                        parsed.title,
+                        parsed.author,
+                        parsed.file_hash,
+                        stored_path,
+                        chapter_count,
+                        created_at,
+                    ),
+                )
+                chapter_rows = [
+                    (
+                        resolved_id,
+                        chapter.chapter_index,
+                        chapter.title,
+                        json.dumps(
+                            [paragraph.to_dict() for paragraph in chapter.paragraphs],
+                            ensure_ascii=False,
+                        ),
+                    )
+                    for chapter in parsed.chapters
+                ]
+                conn.executemany(
+                    """
+                    INSERT INTO chapters (book_id, chapter_index, title, paragraphs_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    chapter_rows,
+                )
+        except sqlite3.IntegrityError:
+            existing = self.get_book_by_hash(parsed.file_hash)
+            if existing is not None:
+                return SaveBookResult(book=existing, already_exists=True)
+            raise
+
+        return SaveBookResult(
+            book=BookRecord(
+                id=resolved_id,
+                title=parsed.title,
+                author=parsed.author,
+                file_hash=parsed.file_hash,
+                epub_path=stored_path,
+                chapter_count=chapter_count,
+                created_at=created_at,
+            ),
+            already_exists=False,
+        )
+
+    def get_book(self, book_id: str) -> BookRecord | None:
+        """Fetch a single book record by ID, or None if missing."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+            return _row_to_book(row) if row is not None else None
+
+    def get_book_by_hash(self, file_hash: str) -> BookRecord | None:
+        """Fetch a single book record by SHA-256 content hash, or None if missing."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM books WHERE file_hash = ?",
+                (file_hash,),
+            ).fetchone()
+            return _row_to_book(row) if row is not None else None
+
+    def list_books(self) -> list[BookSummary]:
+        """List all library books paired with their saved reading state."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    b.*,
+                    r.book_id AS rs_book_id,
+                    r.chapter_index AS rs_chapter_index,
+                    r.paragraph_index AS rs_paragraph_index,
+                    r.char_offset AS rs_char_offset,
+                    r.voice AS rs_voice,
+                    r.speed AS rs_speed,
+                    r.updated_at AS rs_updated_at
+                FROM books b
+                LEFT JOIN reading_state r ON r.book_id = b.id
+                ORDER BY b.created_at DESC, b.id ASC
+                """
+            ).fetchall()
+
+        summaries: list[BookSummary] = []
+        for row in rows:
+            reading_state = (
+                _row_to_reading_state(row, prefix="rs_")
+                if row["rs_book_id"] is not None
+                else None
+            )
+            summaries.append(BookSummary(book=_row_to_book(row), reading_state=reading_state))
+        return summaries
+
+    def list_chapters(self, book_id: str) -> list[ChapterSummary]:
+        """Return ordered chapter summaries with paragraph counts for a book."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    chapter_index,
+                    title,
+                    json_array_length(paragraphs_json) AS paragraph_count
+                FROM chapters
+                WHERE book_id = ?
+                ORDER BY chapter_index ASC
+                """,
+                (book_id,),
+            ).fetchall()
+
+        return [
+            ChapterSummary(
+                chapter_index=int(row["chapter_index"]),
+                title=str(row["title"]),
+                paragraph_count=int(row["paragraph_count"]),
+            )
+            for row in rows
+        ]
+
+    def get_chapter(self, book_id: str, chapter_index: int) -> ChapterRecord | None:
+        """Load a chapter and deserialize its cleaned paragraphs."""
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT book_id, chapter_index, title, paragraphs_json
+                FROM chapters
+                WHERE book_id = ? AND chapter_index = ?
+                """,
+                (book_id, chapter_index),
+            ).fetchone()
+            if row is None:
+                return None
+            raw_paragraphs = json.loads(str(row["paragraphs_json"]))
+
+        paragraphs = [Paragraph.from_dict(item) for item in raw_paragraphs]
+        return ChapterRecord(
+            book_id=str(row["book_id"]),
+            chapter_index=int(row["chapter_index"]),
+            title=str(row["title"]),
+            paragraphs=paragraphs,
+        )
+
+    def get_reading_state(self, book_id: str) -> ReadingState | None:
+        """Fetch saved reading position and audio preferences for a book."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM reading_state WHERE book_id = ?",
+                (book_id,),
+            ).fetchone()
+            return _row_to_reading_state(row) if row is not None else None
+
+    def upsert_reading_state(
+        self,
+        book_id: str,
+        *,
+        chapter_index: int,
+        paragraph_index: int,
+        char_offset: int,
+        voice: str,
+        speed: float,
+    ) -> ReadingState:
+        """Insert or update the saved bookmark and playback preferences for a book."""
+        if chapter_index < 0:
+            raise ValueError(f"chapter_index must be >= 0, got {chapter_index}")
+        if paragraph_index < 0:
+            raise ValueError(f"paragraph_index must be >= 0, got {paragraph_index}")
+        if char_offset < 0:
+            raise ValueError(f"char_offset must be >= 0, got {char_offset}")
+        if speed <= 0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        if not voice.strip():
+            raise ValueError("voice must not be empty")
+
+        updated_at = _utc_now_iso()
+        try:
+            with self._connection() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM books WHERE id = ?",
+                    (book_id,),
+                ).fetchone()
+                if exists is None:
+                    raise BookNotFoundError(f"Book not found: {book_id}")
+
+                conn.execute(
+                    """
+                    INSERT INTO reading_state (
+                        book_id, chapter_index, paragraph_index, char_offset,
+                        voice, speed, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(book_id) DO UPDATE SET
+                        chapter_index = excluded.chapter_index,
+                        paragraph_index = excluded.paragraph_index,
+                        char_offset = excluded.char_offset,
+                        voice = excluded.voice,
+                        speed = excluded.speed,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        book_id,
+                        chapter_index,
+                        paragraph_index,
+                        char_offset,
+                        voice,
+                        speed,
+                        updated_at,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise BookNotFoundError(f"Book not found: {book_id}") from exc
+
+        return ReadingState(
+            book_id=book_id,
+            chapter_index=chapter_index,
+            paragraph_index=paragraph_index,
+            char_offset=char_offset,
+            voice=voice,
+            speed=speed,
+            updated_at=updated_at,
+        )
+
+    def delete_book(self, book_id: str, *, delete_file: bool = False) -> BookRecord | None:
+        """Cascade-delete a book and optionally unlink its stored EPUB file."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+            if row is None:
+                return None
+            record = _row_to_book(row)
+            conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+
+        if delete_file:
+            Path(record.epub_path).unlink(missing_ok=True)
+
+        return record
