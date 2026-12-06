@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 from ebooklib import epub
 
+from midnight_radio.chunker import ChunkerConfig
 from midnight_radio.config import (
     DEFAULT_AUDIO_CACHE_SIZE,
+    DEFAULT_CONFIG_DIR,
     DEFAULT_DATA_DIR,
     DEFAULT_MAX_CHUNK_CHARS,
     DEFAULT_SPEED,
     DEFAULT_TARGET_CHUNK_CHARS,
     DEFAULT_VOICE,
     AppConfig,
+    UserSettings,
+    UserSettingsStore,
 )
 from midnight_radio.models import Paragraph, ParsedBook, ParsedChapter
 from midnight_radio.parsers import EpubParser
@@ -56,6 +62,9 @@ def _make_parsed_book(
 def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     default_cfg = AppConfig()
     assert default_cfg.data_dir == DEFAULT_DATA_DIR
+    assert default_cfg.config_dir == DEFAULT_CONFIG_DIR
+    assert default_cfg.settings_path == DEFAULT_CONFIG_DIR / "settings.json"
+    assert default_cfg.pronunciations_dir == DEFAULT_CONFIG_DIR / "pronunciations"
     assert default_cfg.books_dir == DEFAULT_DATA_DIR / "books"
     assert default_cfg.models_dir == DEFAULT_DATA_DIR / "models"
     assert default_cfg.db_path == DEFAULT_DATA_DIR / "library.db"
@@ -67,6 +76,7 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
 
     env = {
         "MIDNIGHT_DATA_DIR": str(tmp_path / "custom_data"),
+        "MIDNIGHT_CONFIG_DIR": str(tmp_path / "custom_config"),
         "MIDNIGHT_BOOKS_DIR": str(tmp_path / "books_override"),
         "MIDNIGHT_MODEL_DIR": str(tmp_path / "models_override"),
         "MIDNIGHT_DB_PATH": str(tmp_path / "db_override" / "lib.sqlite"),
@@ -78,6 +88,9 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     }
     cfg = AppConfig.from_env(env)
     assert cfg.data_dir == tmp_path / "custom_data"
+    assert cfg.config_dir == tmp_path / "custom_config"
+    assert cfg.settings_path == tmp_path / "custom_config" / "settings.json"
+    assert cfg.pronunciations_dir == tmp_path / "custom_config" / "pronunciations"
     assert cfg.books_dir == tmp_path / "books_override"
     assert cfg.models_dir == tmp_path / "models_override"
     assert cfg.db_path == tmp_path / "db_override" / "lib.sqlite"
@@ -87,11 +100,156 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     assert cfg.default_voice == "bf_emma"
     assert cfg.default_speed == 1.25
 
+    override_pron_cfg = AppConfig.from_env(
+        {
+            "MIDNIGHT_CONFIG_DIR": str(tmp_path / "custom_config"),
+            "MIDNIGHT_PRONUNCIATIONS_DIR": str(tmp_path / "pron_override"),
+        }
+    )
+    assert override_pron_cfg.pronunciations_dir == tmp_path / "pron_override"
+
     cfg.ensure_dirs()
     assert cfg.data_dir.is_dir()
     assert cfg.books_dir.is_dir()
     assert cfg.models_dir.is_dir()
     assert cfg.db_path.parent.is_dir()
+    assert not cfg.config_dir.exists()
+    assert not cfg.pronunciations_dir.exists()
+
+
+def test_user_settings_store_defaults_live_reload_malformed_and_custom_voices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_path = tmp_path / "config" / "settings.json"
+    store = UserSettingsStore(settings_path)
+
+    # Missing file returns defaults without creating directories
+    assert store.get() == UserSettings()
+    assert not settings_path.parent.exists()
+
+    base_cfg = ChunkerConfig(target_chars=350, max_chars=450)
+    assert store.resolve_chunker_config(base_cfg) == base_cfg
+    assert store.list_custom_voices() == []
+
+    # Create valid settings.json
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(
+        json.dumps(
+            {
+                "target_chars": 260,
+                "max_chars": 380,
+                "custom_voices": {
+                    "Late Night": "bm_george:0.5+af_heart:0.5",
+                    "Warm US": "af_heart:0.6+bm_george:0.4",
+                    "Invalid Spec": "xx_missing:0.5+af_heart:0.5",
+                    "Blank": "   ",
+                    "Bad Type": 123,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = store.get()
+    assert loaded.target_chars == 260
+    assert loaded.max_chars == 380
+    assert loaded.custom_voices == {
+        "Late Night": "bm_george:0.5+af_heart:0.5",
+        "Warm US": "af_heart:0.6+bm_george:0.4",
+    }
+
+    custom_voices = store.list_custom_voices()
+    assert [v.to_dict() for v in custom_voices] == [
+        {
+            "id": "bm_george:0.5+af_heart:0.5",
+            "name": "Late Night",
+            "accent": "en-gb",
+            "gender": "male",
+        },
+        {
+            "id": "af_heart:0.6+bm_george:0.4",
+            "name": "Warm US",
+            "accent": "en-us",
+            "gender": "female",
+        },
+    ]
+
+    # Precedence: query params > settings.json > base
+    assert store.resolve_chunker_config(base_cfg) == ChunkerConfig(260, 380)
+    assert store.resolve_chunker_config(base_cfg, target_chars=200) == ChunkerConfig(200, 380)
+    assert store.resolve_chunker_config(
+        base_cfg, target_chars=200, max_chars=320
+    ) == ChunkerConfig(200, 320)
+
+    # Unchanged file uses mtime+size cache without reading disk again
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    assert store.get().target_chars == 260
+    assert read_calls == 0
+
+    # Live edit reloads immediately on mtime/size change
+    monkeypatch.undo()
+    st = settings_path.stat()
+    settings_path.write_text(
+        json.dumps({"target_chars": 300, "max_chars": 420}),
+        encoding="utf-8",
+    )
+    os.utime(settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    assert store.get() == UserSettings(target_chars=300, max_chars=420, custom_voices={})
+    assert store.resolve_chunker_config(base_cfg) == ChunkerConfig(300, 420)
+
+    # Malformed JSON & non-object JSON degrade gracefully to defaults
+    st_bad = settings_path.stat()
+    settings_path.write_text("{broken json", encoding="utf-8")
+    os.utime(settings_path, ns=(st_bad.st_atime_ns, st_bad.st_mtime_ns + 5_000_000))
+    assert store.get() == UserSettings()
+    assert store.resolve_chunker_config(base_cfg) == base_cfg
+
+    st_arr = settings_path.stat()
+    settings_path.write_text("[]", encoding="utf-8")
+    os.utime(settings_path, ns=(st_arr.st_atime_ns, st_arr.st_mtime_ns + 5_000_000))
+    assert store.get() == UserSettings()
+
+    # Invalid chunk bounds drop invalid bounds while keeping valid custom voices
+    st_inv = settings_path.stat()
+    settings_path.write_text(
+        json.dumps(
+            {
+                "target_chars": 400,
+                "max_chars": 200,
+                "custom_voices": {"Kept": "af_heart:0.5+af_bella:0.5"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(settings_path, ns=(st_inv.st_atime_ns, st_inv.st_mtime_ns + 5_000_000))
+    assert store.get() == UserSettings(
+        target_chars=None,
+        max_chars=None,
+        custom_voices={"Kept": "af_heart:0.5+af_bella:0.5"},
+    )
+
+    # Boolean/non-positive bounds rejected; single-sided conflict against base falls back to base
+    st_bool = settings_path.stat()
+    settings_path.write_text(
+        json.dumps({"target_chars": True, "max_chars": -10}),
+        encoding="utf-8",
+    )
+    os.utime(settings_path, ns=(st_bool.st_atime_ns, st_bool.st_mtime_ns + 5_000_000))
+    assert store.get() == UserSettings()
+
+    st_one_sided = settings_path.stat()
+    settings_path.write_text(json.dumps({"target_chars": 600}), encoding="utf-8")
+    os.utime(settings_path, ns=(st_one_sided.st_atime_ns, st_one_sided.st_mtime_ns + 5_000_000))
+    assert store.resolve_chunker_config(base_cfg) == base_cfg
 
 
 @pytest.mark.parametrize(

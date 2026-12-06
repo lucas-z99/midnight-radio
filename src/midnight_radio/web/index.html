@@ -11,6 +11,30 @@
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e1015'/%3E%3Cpath d='M19.5 6.5a9.5 9.5 0 1 0 6 16.8A8 8 0 0 1 16 11.5c0-1.9.6-3.6 1.7-5h1.8z' fill='%23e0a458'/%3E%3Ccircle cx='23' cy='9' r='1.7' fill='%23e0a458'/%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (() => {
+      try {
+        const font = window.localStorage.getItem("midnightRadio.readerFontFamily");
+        const fontMap = {
+          serif: "var(--font-serif)",
+          sans: "var(--font-sans)",
+          mono: "var(--font-mono)",
+        };
+        if (font && Object.prototype.hasOwnProperty.call(fontMap, font)) {
+          document.documentElement.dataset.readerFont = font;
+          document.documentElement.style.setProperty("--reader-font-family", fontMap[font]);
+        }
+        const rawSize = window.localStorage.getItem("midnightRadio.readerFontSize");
+        const parsedSize = rawSize ? Number.parseInt(rawSize, 10) : NaN;
+        if (Number.isInteger(parsedSize)) {
+          const clamped = Math.min(28, Math.max(14, parsedSize));
+          document.documentElement.style.setProperty("--reader-font-size", `${clamped}px`);
+        }
+      } catch {
+        // Ignore storage errors when localStorage is unavailable.
+      }
+    })();
+  </script>
   <script type="module" src="/static/js/app.js"></script>
 </head>
 <body data-mode="library">
@@ -67,7 +91,7 @@
           <span>Library</span>
         </button>
 
-        <div class="tools-menu-wrapper reader-only">
+        <div class="tools-menu-wrapper">
           <button
             id="tools-menu-btn"
             class="icon-btn tools-menu-btn"
@@ -93,7 +117,66 @@
             hidden
           >
             <div
-              class="tools-menu-section"
+              class="tools-menu-section reader-only"
+              role="group"
+              aria-labelledby="tools-section-reading"
+            >
+              <div id="tools-section-reading" class="tools-menu-heading">
+                Reading
+              </div>
+              <div class="tools-menu-control-row">
+                <span id="tools-font-family-label" class="tools-menu-control-label">Font</span>
+                <div class="font-pill-group" role="group" aria-labelledby="tools-font-family-label">
+                  <button
+                    type="button"
+                    class="font-pill is-active"
+                    data-reader-font="serif"
+                    aria-pressed="true"
+                  >Serif</button>
+                  <button
+                    type="button"
+                    class="font-pill"
+                    data-reader-font="sans"
+                    aria-pressed="false"
+                  >Sans</button>
+                  <button
+                    type="button"
+                    class="font-pill"
+                    data-reader-font="mono"
+                    aria-pressed="false"
+                  >Mono</button>
+                </div>
+              </div>
+              <div class="tools-menu-control-row">
+                <span id="tools-font-size-label" class="tools-menu-control-label">Size</span>
+                <div class="font-size-stepper" role="group" aria-labelledby="tools-font-size-label">
+                  <button
+                    id="font-size-dec-btn"
+                    type="button"
+                    class="font-step-btn"
+                    aria-label="Decrease font size"
+                    title="Smaller text"
+                  >A&minus;</button>
+                  <button
+                    id="font-size-reset-btn"
+                    type="button"
+                    class="font-size-readout"
+                    aria-label="Font size 18px (default)"
+                    title="Reset to default (18px)"
+                  >18px</button>
+                  <button
+                    id="font-size-inc-btn"
+                    type="button"
+                    class="font-step-btn"
+                    aria-label="Increase font size"
+                    title="Larger text"
+                  >A+</button>
+                </div>
+              </div>
+            </div>
+
+            <div
+              class="tools-menu-section reader-only"
               role="group"
               aria-labelledby="tools-section-pronunciations"
             >
@@ -134,6 +217,32 @@
                 <span class="tools-menu-item-copy">
                   <span class="tools-menu-item-label">Import overrides (.json)</span>
                   <span class="tools-menu-item-hint">Apply custom Misaki pronunciations</span>
+                </span>
+              </button>
+            </div>
+
+            <div
+              class="tools-menu-section"
+              role="group"
+              aria-labelledby="tools-section-config"
+            >
+              <div id="tools-section-config" class="tools-menu-heading">
+                Config
+              </div>
+              <button
+                id="open-config-btn"
+                class="tools-menu-item"
+                type="button"
+                role="menuitem"
+              >
+                <span class="tools-menu-item-icon" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                </span>
+                <span class="tools-menu-item-copy">
+                  <span class="tools-menu-item-label">Open config folder</span>
+                  <span class="tools-menu-item-hint">Edit settings.json &amp; pronunciations</span>
                 </span>
               </button>
             </div>
@@ -315,15 +424,21 @@
           class="play-btn"
           type="button"
           aria-label="Play"
+          aria-pressed="false"
+          data-state="idle"
           title="Play / Pause (Space)"
         >
-          <svg id="icon-play" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <polygon points="7 4 20 12 7 20 7 4" />
-          </svg>
-          <svg id="icon-pause" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
-            <rect x="6" y="4" width="4.5" height="16" rx="1" />
-            <rect x="13.5" y="4" width="4.5" height="16" rx="1" />
-          </svg>
+          <span class="play-btn-icon play-btn-icon-play" aria-hidden="true">
+            <svg id="icon-play" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <polygon points="7 4 20 12 7 20 7 4" />
+            </svg>
+          </span>
+          <span class="play-btn-icon play-btn-icon-pause" aria-hidden="true">
+            <svg id="icon-pause" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+              <rect x="6" y="4" width="4.5" height="16" rx="1" />
+              <rect x="13.5" y="4" width="4.5" height="16" rx="1" />
+            </svg>
+          </span>
         </button>
 
         <button

@@ -749,7 +749,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional output path for the generated pronunciation prompt when using --oov "
-            "(default: data/pronunciations/_scan_prompt.txt)"
+            "(default: config/pronunciations/_scan_prompt.txt)"
         ),
     )
     return parser

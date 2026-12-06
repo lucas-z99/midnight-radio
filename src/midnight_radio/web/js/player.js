@@ -188,6 +188,7 @@ export class AudioPlayer {
     this.activeSeq = null;
     this.isPlaying = false;
     this.isBuffering = false;
+    this._wasPaused = false;
 
     this.sleepMode = "off"; // "off" | "timed" | "end_of_chapter"
     this.sleepRemainingSec = 0;
@@ -195,6 +196,7 @@ export class AudioPlayer {
 
     this._epoch = 0;
     this._activeObjectUrl = null;
+    this._ignoreAudioPause = false;
     this._blobCache = new Map(); // key -> { url, seq }
     this._inFlight = new Map(); // key -> { controller, promise, seq }
     this._speedDebounceTimer = null;
@@ -204,9 +206,37 @@ export class AudioPlayer {
     this._setupMediaSession();
   }
 
+  get playbackState() {
+    if (this.isPlaying && this.isBuffering) return "loading";
+    if (this.isPlaying) return "playing";
+    if (this._wasPaused && this.bookId && this.activeSeq !== null) return "paused";
+    return "idle";
+  }
+
   _bindAudioEvents() {
     this._audio.addEventListener("ended", () => {
       this._handleChunkEnded();
+    });
+
+    this._audio.addEventListener("playing", () => {
+      this._ignoreAudioPause = false;
+    });
+
+    this._audio.addEventListener("pause", () => {
+      if (this._ignoreAudioPause) {
+        this._ignoreAudioPause = false;
+        return;
+      }
+      if (
+        !this.isPlaying ||
+        this.isBuffering ||
+        !this._activeObjectUrl ||
+        this._audio.ended ||
+        !this._audio.paused
+      ) {
+        return;
+      }
+      this.pause({ commitProgress: true });
     });
 
     this._audio.addEventListener("error", () => {
@@ -215,6 +245,7 @@ export class AudioPlayer {
       }
       this.isPlaying = false;
       this.isBuffering = false;
+      this._wasPaused = Boolean(this.bookId && this.activeSeq !== null);
       this._updateMediaSessionPlaybackState();
       this._emitState();
       this._onError("Audio playback failed for the current chunk.");
@@ -298,6 +329,9 @@ export class AudioPlayer {
   }
 
   _detachAudio() {
+    if (!this._audio.paused) {
+      this._ignoreAudioPause = true;
+    }
     this._audio.pause();
     this._activeObjectUrl = null;
     this._audio.removeAttribute("src");
@@ -380,6 +414,7 @@ export class AudioPlayer {
       pendingSpeed: this.pendingSpeed,
       isPlaying: this.isPlaying,
       isBuffering: this.isBuffering,
+      playbackState: this.playbackState,
       sleepMode: this.sleepMode,
       sleepRemainingSec: this.sleepRemainingSec,
       sleepPendingStop: this.sleepPendingStop,
@@ -472,17 +507,20 @@ export class AudioPlayer {
       resolvedSeq = findFirstPlayableSeq(this.chunks);
     }
 
+    const willPlay = Boolean(autoplay && resolvedSeq !== null);
+    const targetKey = resolvedSeq !== null ? this._makeCacheKey(resolvedSeq) : null;
+
     this.activeSeq = resolvedSeq;
+    this._wasPaused = false;
+    this.isPlaying = willPlay;
+    this.isBuffering = Boolean(willPlay && targetKey && !this._blobCache.has(targetKey));
     this._updateMediaSessionMetadata();
     this._updateMediaSessionPlaybackState();
     this._emitState();
     this._onChunkChange(this.getActiveChunk(), { instantScroll: true, forceScroll: true });
 
-    if (autoplay && this.activeSeq !== null) {
-      this.isPlaying = true;
-      this._updateMediaSessionPlaybackState();
-      this._emitState();
-      this._playSeq(this.activeSeq, epoch);
+    if (willPlay) {
+      void this._playSeq(this.activeSeq, epoch);
     }
   }
 
@@ -496,17 +534,22 @@ export class AudioPlayer {
     this._epoch += 1;
     const epoch = this._epoch;
     this._abortInFlight();
+    const key = this._makeCacheKey(this.activeSeq);
+    this._wasPaused = false;
     this.isPlaying = true;
+    this.isBuffering = !this._blobCache.has(key);
     this._updateMediaSessionPlaybackState();
     this._emitState();
-    this._playSeq(this.activeSeq, epoch);
+    void this._playSeq(this.activeSeq, epoch);
   }
 
   pause({ commitProgress = true } = {}) {
     const wasPlaying = this.isPlaying;
     this._epoch += 1;
+    this._ignoreAudioPause = false;
     this.isPlaying = false;
     this.isBuffering = false;
+    this._wasPaused = Boolean(this.bookId && this.activeSeq !== null);
     this._abortInFlight();
     this._audio.pause();
     this._updateMediaSessionPlaybackState();
@@ -553,6 +596,9 @@ export class AudioPlayer {
     this._pruneCacheWindow(resolvedSeq);
 
     this.activeSeq = resolvedSeq;
+    if (autoplay) {
+      this._wasPaused = false;
+    }
     this.isPlaying = Boolean(autoplay);
     this.isBuffering = Boolean(autoplay && !this._blobCache.has(targetKey));
 
@@ -817,6 +863,7 @@ export class AudioPlayer {
 
       this.isPlaying = false;
       this.isBuffering = false;
+      this._wasPaused = Boolean(this.bookId && this.activeSeq !== null);
       this._detachAudio();
       this._updateMediaSessionPlaybackState();
       this._emitState();
@@ -902,6 +949,7 @@ export class AudioPlayer {
       this._detachAudio();
       this.isPlaying = false;
       this.isBuffering = false;
+      this._wasPaused = Boolean(this.bookId && this.activeSeq !== null);
       if (nextAfterSleep !== null) {
         this.activeSeq = nextAfterSleep;
         this._pruneCacheWindow(nextAfterSleep);
@@ -919,7 +967,9 @@ export class AudioPlayer {
     const nextSeq = findNextPlayableSeq(this.chunks, this.activeSeq);
     if (nextSeq !== null) {
       const epoch = this._epoch;
+      const nextKey = this._makeCacheKey(nextSeq);
       this.activeSeq = nextSeq;
+      this.isBuffering = !this._blobCache.has(nextKey);
       this._updateMediaSessionMetadata();
       this._emitState();
       this._onChunkChange(this.getActiveChunk(), { instantScroll: false, forceScroll: false });
@@ -933,6 +983,7 @@ export class AudioPlayer {
       this._detachAudio();
       this.isPlaying = false;
       this.isBuffering = false;
+      this._wasPaused = Boolean(this.bookId && this.activeSeq !== null);
       this.setSleepTimer("off");
       this._updateMediaSessionPlaybackState();
       this._emitState();
@@ -950,6 +1001,8 @@ export class AudioPlayer {
     this._epoch += 1;
     this.isPlaying = false;
     this.isBuffering = false;
+    this._wasPaused = false;
+    this._ignoreAudioPause = false;
     this.sleepMode = "off";
     this.sleepRemainingSec = 0;
     this.sleepPendingStop = false;

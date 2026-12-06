@@ -256,3 +256,13 @@ export function uploadBookPronunciations(bookId, overrides) {
     body: JSON.stringify(overrides),
   });
 }
+
+/**
+ * Seed missing config files and open the user-editable config directory in the OS file manager.
+ * @returns {Promise<{ path: string }>}
+ */
+export function openConfigFolder() {
+  return requestJson("/api/system/open-config", {
+    method: "POST",
+  });
+}

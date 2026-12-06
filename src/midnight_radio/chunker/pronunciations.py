@@ -27,7 +27,7 @@ def _clean_overrides(overrides: Mapping[str, str]) -> dict[str, str]:
             continue
         key = raw_key.strip()
         value = raw_value.strip()
-        if key and value:
+        if key and not key.startswith("_") and value:
             cleaned[key] = value
     return cleaned
 
@@ -207,6 +207,8 @@ class PronunciationStore:
         self,
         book_id: str,
         overrides: Mapping[str, object],
+        *,
+        book_title: str | None = None,
     ) -> dict[str, str]:
         """Validate, atomically write, and cache-refresh ``{book_id}.json`` overrides."""
         book_path = self._book_path(book_id)
@@ -217,14 +219,24 @@ class PronunciationStore:
 
         validated: dict[str, str] = {}
         for raw_key, raw_val in overrides.items():
-            if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    "Pronunciation overrides must map string words to string replacements"
+                )
+            if raw_key.strip().startswith("_"):
+                continue
+            if not isinstance(raw_val, str):
                 raise ValueError(
                     "Pronunciation overrides must map string words to string replacements"
                 )
             validated[raw_key] = raw_val
 
         cleaned = _clean_overrides(validated)
-        payload = json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
+        disk_payload: dict[str, str] = {}
+        if book_title is not None and book_title.strip():
+            disk_payload["_book"] = book_title.strip()
+        disk_payload.update(cleaned)
+        payload = json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n"
 
         with self._lock:
             self.pronunciations_dir.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@ import {
   fetchHealth,
   fetchVoices,
   getChunkerOverrides,
+  openConfigFolder,
   saveProgress,
   startModelDownload,
   uploadBook,
@@ -24,6 +25,18 @@ import { ReaderView, bindKeyboardShortcuts } from "./reader.js";
 const HEALTH_POLL_MS = 1500;
 const PROGRESS_SAVE_DEBOUNCE_MS = 700;
 const MOBILE_BREAKPOINT_PX = 900;
+const READER_FONT_KEY = "midnightRadio.readerFontFamily";
+const READER_SIZE_KEY = "midnightRadio.readerFontSize";
+const DEFAULT_READER_FONT = "serif";
+const DEFAULT_READER_SIZE = 18;
+const MIN_READER_SIZE = 14;
+const MAX_READER_SIZE = 28;
+const READER_SIZE_STEP = 1;
+const READER_FONT_STACKS = Object.freeze({
+  serif: "var(--font-serif)",
+  sans: "var(--font-sans)",
+  mono: "var(--font-mono)",
+});
 
 function isMobileViewport() {
   return window.innerWidth <= MOBILE_BREAKPOINT_PX;
@@ -50,9 +63,14 @@ document.addEventListener("DOMContentLoaded", () => {
     libraryCloseBtn: document.getElementById("library-close-btn"),
     toolsMenuBtn: document.getElementById("tools-menu-btn"),
     toolsMenu: document.getElementById("tools-menu"),
+    fontPills: Array.from(document.querySelectorAll(".font-pill[data-reader-font]")),
+    fontSizeDecBtn: document.getElementById("font-size-dec-btn"),
+    fontSizeResetBtn: document.getElementById("font-size-reset-btn"),
+    fontSizeIncBtn: document.getElementById("font-size-inc-btn"),
     downloadPromptBtn: document.getElementById("download-prompt-btn"),
     importPronunciationsBtn: document.getElementById("import-pronunciations-btn"),
     pronunciationsFileInput: document.getElementById("pronunciations-file-input"),
+    openConfigBtn: document.getElementById("open-config-btn"),
     overlayBackdrop: document.getElementById("overlay-backdrop"),
     epubDropzone: document.getElementById("epub-dropzone"),
     epubFileInput: document.getElementById("epub-file-input"),
@@ -114,6 +132,9 @@ document.addEventListener("DOMContentLoaded", () => {
     toolsMenuOpen: false,
     isDownloadingPrompt: false,
     isImportingPronunciations: false,
+    isOpeningConfig: false,
+    readerFont: DEFAULT_READER_FONT,
+    readerFontSize: DEFAULT_READER_SIZE,
     confirmDeleteBookId: null,
     healthPollTimer: null,
     progressSaveTimer: null,
@@ -157,10 +178,91 @@ document.addEventListener("DOMContentLoaded", () => {
     els.sleepMenu.hidden = !state.sleepMenuOpen;
     els.sleepBtn.setAttribute("aria-expanded", String(state.sleepMenuOpen));
 
-    const showToolsMenu = inReader && state.toolsMenuOpen;
+    const showToolsMenu = state.toolsMenuOpen;
     els.toolsMenu.hidden = !showToolsMenu;
     els.toolsMenuBtn.setAttribute("aria-expanded", String(showToolsMenu));
     els.toolsMenuBtn.classList.toggle("is-active", showToolsMenu);
+  }
+
+  function normalizeReaderFont(value) {
+    return value && Object.prototype.hasOwnProperty.call(READER_FONT_STACKS, value)
+      ? value
+      : DEFAULT_READER_FONT;
+  }
+
+  function clampReaderFontSize(value) {
+    const num = Number.parseInt(String(value ?? ""), 10);
+    if (!Number.isFinite(num)) return DEFAULT_READER_SIZE;
+    return Math.min(MAX_READER_SIZE, Math.max(MIN_READER_SIZE, num));
+  }
+
+  function loadTypographyPrefs() {
+    try {
+      state.readerFont = normalizeReaderFont(window.localStorage.getItem(READER_FONT_KEY));
+      state.readerFontSize = clampReaderFontSize(window.localStorage.getItem(READER_SIZE_KEY));
+    } catch {
+      state.readerFont = DEFAULT_READER_FONT;
+      state.readerFontSize = DEFAULT_READER_SIZE;
+    }
+  }
+
+  function applyTypography({ persist = false } = {}) {
+    const font = normalizeReaderFont(state.readerFont);
+    const size = clampReaderFontSize(state.readerFontSize);
+    state.readerFont = font;
+    state.readerFontSize = size;
+
+    document.documentElement.dataset.readerFont = font;
+    document.documentElement.style.setProperty("--reader-font-family", READER_FONT_STACKS[font]);
+    document.documentElement.style.setProperty("--reader-font-size", `${size}px`);
+
+    for (const pill of els.fontPills) {
+      const isSelected = pill.dataset.readerFont === font;
+      pill.classList.toggle("is-active", isSelected);
+      pill.setAttribute("aria-pressed", String(isSelected));
+    }
+
+    if (els.fontSizeResetBtn) {
+      els.fontSizeResetBtn.textContent = `${size}px`;
+      const isModified = size !== DEFAULT_READER_SIZE;
+      els.fontSizeResetBtn.classList.toggle("is-modified", isModified);
+      els.fontSizeResetBtn.setAttribute(
+        "aria-label",
+        isModified
+          ? `Font size ${size}px (click to reset to ${DEFAULT_READER_SIZE}px)`
+          : `Font size ${size}px (default)`,
+      );
+    }
+    if (els.fontSizeDecBtn) {
+      els.fontSizeDecBtn.disabled = size <= MIN_READER_SIZE;
+    }
+    if (els.fontSizeIncBtn) {
+      els.fontSizeIncBtn.disabled = size >= MAX_READER_SIZE;
+    }
+
+    if (persist) {
+      try {
+        window.localStorage.setItem(READER_FONT_KEY, font);
+        window.localStorage.setItem(READER_SIZE_KEY, String(size));
+      } catch {
+        // Ignore storage errors when localStorage is unavailable.
+      }
+    }
+  }
+
+  function setReaderFont(family) {
+    state.readerFont = normalizeReaderFont(family);
+    applyTypography({ persist: true });
+  }
+
+  function stepReaderFontSize(delta) {
+    state.readerFontSize = clampReaderFontSize(state.readerFontSize + delta);
+    applyTypography({ persist: true });
+  }
+
+  function resetReaderFontSize() {
+    state.readerFontSize = DEFAULT_READER_SIZE;
+    applyTypography({ persist: true });
   }
 
   function closeAllOverlays() {
@@ -551,10 +653,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function renderPlayerState(snapshot) {
     const hasPlayable = snapshot.activeSeq !== null && snapshot.position.total > 0;
+    const playbackState =
+      snapshot.playbackState ||
+      (snapshot.isPlaying ? (snapshot.isBuffering ? "loading" : "playing") : "idle");
+    const isActive = playbackState === "playing" || playbackState === "loading";
+
     els.playPauseBtn.disabled = !hasPlayable;
-    els.playPauseBtn.setAttribute("aria-label", snapshot.isPlaying ? "Pause" : "Play");
-    els.iconPlay.hidden = snapshot.isPlaying;
-    els.iconPause.hidden = !snapshot.isPlaying;
+    els.playPauseBtn.dataset.state = playbackState;
+    els.playPauseBtn.classList.toggle("is-playing", isActive);
+    els.playPauseBtn.setAttribute("aria-label", isActive ? "Pause" : "Play");
+    els.playPauseBtn.setAttribute("aria-pressed", String(isActive));
+    els.iconPlay.toggleAttribute("hidden", isActive);
+    els.iconPause.toggleAttribute("hidden", !isActive);
 
     const totalChapters = state.chapters.length;
     els.prevChapterBtn.disabled = state.currentChapterIndex <= 0;
@@ -766,6 +876,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const resolvedStartSeq = startAtEnd
         ? findLastPlayableSeq(chunks)
         : startSeq;
+      const shouldAutoplay = Boolean(autoplay && player.isPlaying);
 
       reader.renderChapter({
         chapter: chapterSummary,
@@ -784,7 +895,7 @@ document.addEventListener("DOMContentLoaded", () => {
         speed: player.pendingSpeed,
         bookmark,
         startSeq: resolvedStartSeq,
-        autoplay,
+        autoplay: shouldAutoplay,
         chunkerOverrides: state.chunkerOverrides,
       });
 
@@ -793,6 +904,9 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } catch (err) {
       if (token !== state.loadToken) return;
+      if (autoplay) {
+        player.pause({ commitProgress: false });
+      }
       showToast(err?.detail || "Failed to load chapter.", { isError: true });
     }
   }
@@ -847,6 +961,15 @@ document.addEventListener("DOMContentLoaded", () => {
           chunks: [],
         });
         renderToc();
+        player.loadChapter({
+          book: detail.book,
+          chapterIndex: 0,
+          chapterTitle: "Empty book",
+          chunks: [],
+          voice: defaultVoice,
+          speed: defaultSpeed,
+          autoplay: false,
+        });
         return;
       }
 
@@ -973,6 +1096,24 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  async function handleOpenConfigFolder() {
+    if (state.isOpeningConfig) return;
+    state.isOpeningConfig = true;
+    els.openConfigBtn.disabled = true;
+    try {
+      const result = await openConfigFolder();
+      const openedPath = result?.path || "config";
+      showToast(`Opened config folder: ${openedPath}`);
+    } catch (err) {
+      showToast(err?.detail || err?.message || "Could not open config folder.", {
+        isError: true,
+      });
+    } finally {
+      state.isOpeningConfig = false;
+      els.openConfigBtn.disabled = false;
+    }
+  }
+
   function bindUIEvents() {
     els.brandHomeBtn.addEventListener("click", (e) => {
       blurPointerButton(e);
@@ -1000,12 +1141,40 @@ document.addEventListener("DOMContentLoaded", () => {
     els.toolsMenuBtn.addEventListener("click", (e) => {
       blurPointerButton(e);
       e.stopPropagation();
-      if (state.mode !== "reader") return;
       state.toolsMenuOpen = !state.toolsMenuOpen;
       state.sleepMenuOpen = false;
       state.libraryDrawerOpen = false;
       state.tocDrawerOpenMobile = false;
       syncOverlayUI();
+    });
+
+    for (const pill of els.fontPills) {
+      pill.addEventListener("click", (e) => {
+        blurPointerButton(e);
+        setReaderFont(pill.dataset.readerFont);
+      });
+    }
+
+    els.fontSizeDecBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      stepReaderFontSize(-READER_SIZE_STEP);
+    });
+
+    els.fontSizeResetBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      resetReaderFontSize();
+    });
+
+    els.fontSizeIncBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      stepReaderFontSize(READER_SIZE_STEP);
+    });
+
+    els.openConfigBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+      void handleOpenConfigFolder();
     });
 
     els.downloadPromptBtn.addEventListener("click", (e) => {
@@ -1215,7 +1384,10 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function init() {
+    loadTypographyPrefs();
+    applyTypography({ persist: false });
     bindUIEvents();
+    renderPlayerState(player.getSnapshot());
     syncOverlayUI();
 
     await Promise.all([

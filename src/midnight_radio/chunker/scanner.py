@@ -538,12 +538,12 @@ def format_oov_report(report: OovReport) -> str:
         )
 
     target_file = (
-        f"data/pronunciations/{report.book_id}.json"
+        f"config/pronunciations/{report.book_id}.json"
         if report.book_id
-        else "data/pronunciations/<book_id>.json"
+        else "config/pronunciations/<book_id>.json"
     )
     lines.append("")
-    lines.append(f"Tip: Add overrides to data/pronunciations/global.json or {target_file}.")
+    lines.append(f"Tip: Add overrides to config/pronunciations/global.json or {target_file}.")
     return "\n".join(lines)
 
 
@@ -555,9 +555,9 @@ def build_pronunciation_prompt(
     """Build a self-contained plain-text LLM prompt for Misaki pronunciation overrides."""
     resolved_book_id = book_id if book_id is not None else report.book_id
     target_filename = (
-        f"data/pronunciations/{resolved_book_id}.json"
+        f"config/pronunciations/{resolved_book_id}.json"
         if resolved_book_id
-        else "data/pronunciations/<book_id>.json"
+        else "config/pronunciations/<book_id>.json"
     )
     accent = "en-gb" if report.british else "en-us"
     author = report.book_author.strip() or "Unknown"

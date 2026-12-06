@@ -113,14 +113,16 @@ def _make_test_app(
     ready: bool = True,
     static_dir: Path | None = None,
     lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
+    folder_opener: Callable[[Path], None] | None = None,
 ) -> tuple[TestClient, FakeTTSEngine, AppConfig]:
-    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     engine = FakeTTSEngine(ready=ready)
     resolved_static = static_dir or (tmp_path / "empty_web")
     app = create_app(
         cfg,
         engine=engine,
         lexicon_lookup_factory=lexicon_lookup_factory,
+        folder_opener=folder_opener,
         static_dir=resolved_static,
     )
     return TestClient(app), engine, cfg
@@ -155,7 +157,7 @@ def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
 
 
 def test_default_web_ui_assets_served(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     app = create_app(cfg, engine=FakeTTSEngine(ready=True))
     with TestClient(app) as client:
         root_resp = client.get("/")
@@ -166,8 +168,13 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
         for element_id in (
             'id="tools-menu-btn"',
             'id="tools-menu"',
+            'id="font-size-dec-btn"',
+            'id="font-size-reset-btn"',
+            'id="font-size-inc-btn"',
             'id="download-prompt-btn"',
             'id="import-pronunciations-btn"',
+            'id="open-config-btn"',
+            'aria-pressed="false"',
         ):
             assert element_id in root_resp.text
 
@@ -475,7 +482,7 @@ def test_audio_endpoint_caching_validation_disconnect_and_zero_disk_wavs(
 def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
     tmp_path: Path,
 ) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     engine = FakeTTSEngine(ready=True)
     app = create_app(cfg, engine=engine, static_dir=tmp_path / "empty_web")
 
@@ -548,7 +555,7 @@ def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
 
 
 def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
     (cfg.models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
     (cfg.models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
@@ -700,7 +707,7 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
         body = prompt_resp.text
         assert "Book: Crime & Punishment: Vol. 1" in body
         assert "Author: Fyodor Dostoevsky" in body
-        assert f"Target override file: data/pronunciations/{book_id}.json" in body
+        assert f"Target override file: config/pronunciations/{book_id}.json" in body
         assert MISAKI_ENGLISH_PHONEME_SYMBOLS in body
         assert "Raskolnikov" in body
         assert "Kopeck" in body
@@ -778,18 +785,203 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
         put_resp = client.put(
             f"/api/books/{book_id}/pronunciations",
             json={
+                "_note": "custom note ignored",
                 "Raskolnikov": "[Raskolnikov](/ɹʌskˈɔlnɪkɔf/)",
                 "Ivan": "[Ivan](/ɪvˈɑn/)",
             },
         )
         assert put_resp.status_code == 200
         assert put_resp.json()["count"] == 2
-        assert (cfg.pronunciations_dir / f"{book_id}.json").is_file()
+        assert "_note" not in put_resp.json()["overrides"]
+        saved_file = cfg.pronunciations_dir / f"{book_id}.json"
+        assert saved_file.is_file()
+        disk_payload = json.loads(saved_file.read_text(encoding="utf-8"))
+        assert list(disk_payload.keys())[0] == "_book"
+        assert disk_payload["_book"] == "Crime & Punishment: Vol. 1"
 
         audio_resp = client.get(f"/api/books/{book_id}/chapters/0/chunks/1/audio")
         assert audio_resp.status_code == 200
         sent_text = engine.calls[-1][0]
         assert "[Raskolnikov](/ɹʌskˈɔlnɪkɔf/)" in sent_text
         assert "[Ivan](/ɪvˈɑn/)" in sent_text
+
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_user_settings_chunking_precedence_and_custom_voices_api(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg.models_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
+    (cfg.models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
+
+    class _FakeG2P:
+        def __init__(self, british: bool) -> None:
+            self.british = british
+
+        def __call__(self, text: str) -> tuple[str, list[str]]:
+            return (f"{'uk' if self.british else 'us'}:{text}", [])
+
+    class _FakeKokoro:
+        def get_voices(self) -> list[str]:
+            return ["af_heart", "af_bella", "bm_george"]
+
+        def get_voice_style(self, name: str) -> np.ndarray:
+            val = 1.0 if name == "af_heart" else 3.0
+            return np.full((1, 256), val, dtype=np.float32)
+
+        def create(
+            self,
+            text: str,
+            voice: object,
+            speed: float = 1.0,
+            is_phonemes: bool = False,
+        ) -> tuple[np.ndarray, int]:
+            return np.full(120, 0.1, dtype=np.float32), 24_000
+
+    kokoro_engine = KokoroEngine(
+        models_dir=cfg.models_dir,
+        kokoro_factory=lambda _m, _v: _FakeKokoro(),
+        g2p_factory=lambda british: _FakeG2P(british),
+    )
+    app = create_app(cfg, engine=kokoro_engine, static_dir=tmp_path / "empty_web")
+    epub_bytes = _build_sample_epub_bytes(title="Settings Precedence Book")
+
+    with TestClient(app) as client:
+        book_id = client.post(
+            "/api/books",
+            files={"file": ("settings.epub", epub_bytes, "application/epub+zip")},
+        ).json()["book"]["id"]
+
+        # Without settings.json -> AppConfig defaults
+        detail_default = client.get(f"/api/books/{book_id}").json()
+        assert detail_default["chunker_config"] == {"target_chars": 350, "max_chars": 450}
+        default_chunks = client.get(f"/api/books/{book_id}/chapters/0").json()
+
+        # Write settings.json -> live reload updates chunking defaults and custom voices
+        cfg.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.settings_path.write_text(
+            json.dumps(
+                {
+                    "target_chars": 40,
+                    "max_chars": 60,
+                    "custom_voices": {
+                        "Late Night": "bm_george:0.5+af_heart:0.5",
+                        "Broken Blend": "xx_missing:0.5+af_heart:0.5",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        detail_custom = client.get(f"/api/books/{book_id}").json()
+        assert detail_custom["chunker_config"] == {"target_chars": 40, "max_chars": 60}
+
+        settings_chunks = client.get(f"/api/books/{book_id}/chapters/0").json()
+        assert len(settings_chunks) > len(default_chunks)
+
+        # Explicit query parameters override settings.json
+        override_chunks = client.get(
+            f"/api/books/{book_id}/chapters/0",
+            params={"target_chars": 350, "max_chars": 450},
+        ).json()
+        assert len(override_chunks) == len(default_chunks)
+
+        # Audio endpoint honors settings.json when query bounds omitted and query bounds when set
+        audio_from_settings = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{len(settings_chunks) - 1}/audio",
+            params={"voice": "bm_george:0.5+af_heart:0.5"},
+        )
+        assert audio_from_settings.status_code == 200
+        assert audio_from_settings.headers["content-type"].startswith("audio/wav")
+
+        audio_out_of_range_override = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{len(settings_chunks) - 1}/audio",
+            params={"target_chars": 350, "max_chars": 450},
+        )
+        assert audio_out_of_range_override.status_code == 404
+
+        voices_payload = client.get("/api/voices").json()
+        custom_matches = [
+            v for v in voices_payload if v["id"] == "bm_george:0.5+af_heart:0.5"
+        ]
+        assert custom_matches == [
+            {
+                "id": "bm_george:0.5+af_heart:0.5",
+                "name": "Late Night",
+                "accent": "en-gb",
+                "gender": "male",
+            }
+        ]
+        assert all(v["name"] != "Broken Blend" for v in voices_payload)
+
+        # Malformed settings.json falls back cleanly to AppConfig defaults
+        st = cfg.settings_path.stat()
+        cfg.settings_path.write_text("{malformed json", encoding="utf-8")
+        os.utime(cfg.settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        detail_fallback = client.get(f"/api/books/{book_id}").json()
+        assert detail_fallback["chunker_config"] == {"target_chars": 350, "max_chars": 450}
+        assert all(
+            v["name"] != "Late Night" for v in client.get("/api/voices").json()
+        )
+
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_open_config_endpoint_seeds_without_clobbering_and_invokes_opener(
+    tmp_path: Path,
+) -> None:
+    opened_paths: list[Path] = []
+    client, _engine, cfg = _make_test_app(
+        tmp_path,
+        folder_opener=lambda path: opened_paths.append(path),
+    )
+
+    with client:
+        assert not cfg.config_dir.exists()
+
+        first_resp = client.post("/api/system/open-config")
+        assert first_resp.status_code == 200
+        expected_path = cfg.config_dir.resolve()
+        assert first_resp.json() == {"path": str(expected_path)}
+        assert opened_paths == [expected_path]
+
+        assert cfg.config_dir.is_dir()
+        assert cfg.pronunciations_dir.is_dir()
+        assert json.loads(cfg.settings_path.read_text(encoding="utf-8")) == {
+            "target_chars": 350,
+            "max_chars": 450,
+            "custom_voices": {},
+        }
+        global_pron_path = cfg.pronunciations_dir / "global.json"
+        assert json.loads(global_pron_path.read_text(encoding="utf-8")) == {}
+
+        # Existing edited files must never be overwritten on subsequent calls
+        custom_settings = {
+            "target_chars": 240,
+            "max_chars": 360,
+            "custom_voices": {"Reader Mix": "af_heart:0.5+af_bella:0.5"},
+        }
+        custom_global = {"Fyodor": "Fyo-dor"}
+        cfg.settings_path.write_text(json.dumps(custom_settings), encoding="utf-8")
+        global_pron_path.write_text(json.dumps(custom_global), encoding="utf-8")
+
+        second_resp = client.post("/api/system/open-config")
+        assert second_resp.status_code == 200
+        assert opened_paths == [expected_path, expected_path]
+        assert json.loads(cfg.settings_path.read_text(encoding="utf-8")) == custom_settings
+        assert json.loads(global_pron_path.read_text(encoding="utf-8")) == custom_global
+
+    # Opener failure returns clean 500 error
+    def _failing_opener(_path: Path) -> None:
+        raise OSError("desktop file manager unavailable")
+
+    fail_client, _e2, _c2 = _make_test_app(
+        tmp_path / "fail_open",
+        folder_opener=_failing_opener,
+    )
+    with fail_client:
+        err_resp = fail_client.post("/api/system/open-config")
+        assert err_resp.status_code == 500
+        assert "Failed to open config folder" in err_resp.json()["detail"]
 
     assert list(tmp_path.rglob("*.wav")) == []

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -20,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from midnight_radio.chunker import (
     DEFAULT_CAP_LIMIT,
     DEFAULT_OOV_LIMIT,
+    ChunkerConfig,
     LexiconLookup,
     PronunciationStore,
     build_misaki_lexicon_lookup,
@@ -29,7 +32,13 @@ from midnight_radio.chunker import (
     sanitize_filename_stem,
     scan_chapters_pronunciations,
 )
-from midnight_radio.config import MAX_SPEED, MIN_SPEED, AppConfig
+from midnight_radio.config import (
+    MAX_SPEED,
+    MIN_SPEED,
+    AppConfig,
+    UserSettingsStore,
+    seed_config_files,
+)
 from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
 from midnight_radio.storage import BookNotFoundError, LibraryStore
@@ -140,6 +149,16 @@ def _get_store(app: FastAPI) -> LibraryStore:
     return created
 
 
+def _open_folder_in_os(path: Path) -> None:
+    resolved = path.resolve()
+    if sys.platform == "win32":
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.run(["open", str(resolved)], check=True)
+    else:
+        subprocess.run(["xdg-open", str(resolved)], check=True)
+
+
 def create_app(
     config: AppConfig | None = None,
     *,
@@ -148,6 +167,8 @@ def create_app(
     engine: TTSEngine | None = None,
     tts_service: TTSService | None = None,
     pronunciation_store: PronunciationStore | None = None,
+    user_settings_store: UserSettingsStore | None = None,
+    folder_opener: Callable[[Path], None] | None = None,
     lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
@@ -165,6 +186,10 @@ def create_app(
     resolved_pronunciations = pronunciation_store or PronunciationStore(
         resolved_config.pronunciations_dir
     )
+    resolved_user_settings = user_settings_store or UserSettingsStore(
+        resolved_config.settings_path
+    )
+    resolved_folder_opener = folder_opener or _open_folder_in_os
     resolved_lexicon_factory: Callable[[bool], LexiconLookup] = (
         lexicon_lookup_factory
         if lexicon_lookup_factory is not None
@@ -186,6 +211,17 @@ def create_app(
 
     resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
 
+    def _resolve_chunker_config(
+        *,
+        target_chars: int | None = None,
+        max_chars: int | None = None,
+    ) -> ChunkerConfig:
+        return resolved_user_settings.resolve_chunker_config(
+            resolved_config.chunker_config,
+            target_chars=target_chars,
+            max_chars=max_chars,
+        )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         resolved_config.ensure_dirs()
@@ -201,6 +237,8 @@ def create_app(
     app.state.parser = resolved_parser
     app.state.tts_service = resolved_tts_service
     app.state.pronunciation_store = resolved_pronunciations
+    app.state.user_settings_store = resolved_user_settings
+    app.state.folder_opener = resolved_folder_opener
     app.state.lexicon_lookup_factory = resolved_lexicon_factory
     app.state.static_dir = resolved_static_dir
 
@@ -227,9 +265,28 @@ def create_app(
         status_code = 200 if result["status"] == "ready" else 202
         return JSONResponse(content=result, status_code=status_code)
 
+    @app.post("/api/system/open-config")
+    async def post_open_config() -> dict[str, str]:
+        try:
+            resolved_path = seed_config_files(resolved_config)
+            await asyncio.to_thread(resolved_folder_opener, resolved_path)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to open config folder: {exc}",
+            ) from exc
+        return {"path": str(resolved_path)}
+
     @app.get("/api/voices")
     async def get_voices() -> list[dict[str, str]]:
-        return [voice.to_dict() for voice in resolved_tts_service.list_voices()]
+        voices = [voice.to_dict() for voice in resolved_tts_service.list_voices()]
+        seen_ids = {voice["id"] for voice in voices}
+        for custom in resolved_user_settings.list_custom_voices():
+            item = custom.to_dict()
+            if item["id"] not in seen_ids:
+                voices.append(item)
+                seen_ids.add(item["id"])
+        return voices
 
     @app.get("/api/books")
     async def get_books() -> list[dict[str, Any]]:
@@ -331,7 +388,7 @@ def create_app(
             "reading_state": (
                 _reading_state_to_dict(reading_state) if reading_state is not None else None
             ),
-            "chunker_config": resolved_config.chunker_config.to_dict(),
+            "chunker_config": _resolve_chunker_config().to_dict(),
         }
 
     @app.get("/api/books/{book_id}/chapters/{chapter_index}")
@@ -342,7 +399,7 @@ def create_app(
         max_chars: int | None = None,
     ) -> list[dict[str, Any]]:
         try:
-            chunker_cfg = resolved_config.chunker_config.with_overrides(
+            chunker_cfg = _resolve_chunker_config(
                 target_chars=target_chars,
                 max_chars=max_chars,
             )
@@ -455,7 +512,8 @@ def create_app(
         request: Request,
     ) -> dict[str, Any]:
         library = _get_store(app)
-        if library.get_book(book_id) is None:
+        book = library.get_book(book_id)
+        if book is None:
             raise HTTPException(status_code=404, detail="Book not found")
 
         try:
@@ -470,7 +528,11 @@ def create_app(
             )
 
         try:
-            saved = resolved_pronunciations.save_book_overrides(book_id, payload)
+            saved = resolved_pronunciations.save_book_overrides(
+                book_id,
+                payload,
+                book_title=book.title,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -492,7 +554,7 @@ def create_app(
         max_chars: int | None = None,
     ) -> Response:
         try:
-            chunker_cfg = resolved_config.chunker_config.with_overrides(
+            chunker_cfg = _resolve_chunker_config(
                 target_chars=target_chars,
                 max_chars=max_chars,
             )

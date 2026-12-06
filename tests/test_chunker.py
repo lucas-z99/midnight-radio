@@ -812,6 +812,8 @@ def test_bench_parsers_hooks_and_cli(
 
 def test_apply_pronunciation_overrides_case_boundaries_and_misaki_syntax() -> None:
     overrides = {
+        "_book": "Should Not Match",
+        "_note": "ignored metadata",
         "Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)",
         "Fyodor Pavlovich": "[Fyodor Pavlovich](/fjˈoʊdɔɹ pˈɑːvləvɪtʃ/)",
         "kopeck": "koh-peck",
@@ -823,14 +825,14 @@ def test_apply_pronunciation_overrides_case_boundaries_and_misaki_syntax() -> No
     text = (
         "Fyodor met Fyodor Pavlovich and FYODOR's brother Fyodorov. "
         "One kopeck, Kopeck, KOPECK. Keep us in the US, Polish vs polish. "
-        "Already [Fyodor](/kˈʌstəm/). Letters a and b."
+        "Already [Fyodor](/kˈʌstəm/). Letters a and b. Preserve _book and _note."
     )
     applied = apply_pronunciation_overrides(text, overrides)
     assert applied == (
         "[Fyodor](/fjˈoʊdɔɹ/) met [Fyodor Pavlovich](/fjˈoʊdɔɹ pˈɑːvləvɪtʃ/) "
         "and [Fyodor](/fjˈoʊdɔɹ/)'s brother Fyodorov. "
         "One koh-peck, Koh-peck, koh-peck. Keep us in the U.S., Poh-lish vs polish. "
-        "Already [Fyodor](/kˈʌstəm/). Letters b and c."
+        "Already [Fyodor](/kˈʌstəm/). Letters b and c. Preserve _book and _note."
     )
 
 
@@ -850,11 +852,18 @@ def test_pronunciation_store_precedence_mtime_cache_and_recovery(
     book_path = pron_dir / "book1.json"
 
     global_path.write_text(
-        json.dumps({"Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}),
+        json.dumps({"_note": "global metadata", "Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}),
         encoding="utf-8",
     )
     book_path.write_text(
-        json.dumps({"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)", "Mitya": "Meet-ya"}),
+        json.dumps(
+            {
+                "_book": "Book One",
+                " _comment ": "also ignored",
+                "Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)",
+                "Mitya": "Meet-ya",
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -863,8 +872,8 @@ def test_pronunciation_store_precedence_mtime_cache_and_recovery(
         "kopeck": "koh-peck",
         "Mitya": "Meet-ya",
     }
-    assert store.apply("Fyodor paid Mitya a kopeck.", book_id="book1") == (
-        "[Fyodor](/fjˈoʊdɔɹ/) paid Meet-ya a koh-peck."
+    assert store.apply("Fyodor paid Mitya a kopeck. _book _note", book_id="book1") == (
+        "[Fyodor](/fjˈoʊdɔɹ/) paid Meet-ya a koh-peck. _book _note"
     )
     # Path traversal or 'global' book_id falls back to global-only overrides
     assert store.get_overrides("../secret") == {"Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}
@@ -964,7 +973,7 @@ def test_oov_scanner_lexicon_and_bench_cli(
     formatted = format_oov_report(report)
     assert "Midnight Radio OOV Lexicon Scan" in formatted
     assert "Alyosha" in formatted
-    assert "data/pronunciations/global.json" in formatted
+    assert "config/pronunciations/global.json" in formatted
 
     # Chapter selection restricts scan scope
     ch1_only = scan_book_oov(
@@ -991,8 +1000,9 @@ def test_oov_scanner_lexicon_and_bench_cli(
     assert misaki_checker("FYODOR") is False
     assert misaki_checker("Karamazov") is False
 
-    # CLI --oov and --oov-limit with mocked lookup (isolated from repo data/)
+    # CLI --oov and --oov-limit with mocked lookup (isolated from repo data/ and config/)
     monkeypatch.setenv("MIDNIGHT_DATA_DIR", str(tmp_path / "cli_data"))
+    monkeypatch.setenv("MIDNIGHT_CONFIG_DIR", str(tmp_path / "cli_config"))
     epub_path = _write_test_epub(tmp_path / "oov_cli.epub")
     import midnight_radio.chunker.bench as bench_module
 
@@ -1009,7 +1019,7 @@ def test_oov_scanner_lexicon_and_bench_cli(
     assert "Midnight Radio OOV Lexicon Scan" in cli_out
     assert "Rank | Word" in cli_out
     assert "Prompt written to:" in cli_out
-    assert (tmp_path / "cli_data" / "pronunciations" / "_scan_prompt.txt").is_file()
+    assert (tmp_path / "cli_config" / "pronunciations" / "_scan_prompt.txt").is_file()
 
     assert bench_main([str(epub_path), "--oov", "--oov-limit", "3", "--json"]) == 0
     oov_json = json.loads(capsys.readouterr().out)
@@ -1149,7 +1159,7 @@ def test_build_pronunciation_prompt_and_filename_sanitizer() -> None:
     prompt = build_pronunciation_prompt(report)
     assert "Book: The Brothers Karamazov" in prompt
     assert "Author: Fyodor Dostoevsky" in prompt
-    assert "Target override file: data/pronunciations/bk123.json" in prompt
+    assert "Target override file: config/pronunciations/bk123.json" in prompt
     assert "ONLY a valid JSON object" in prompt
     assert '"[Word](/phonemes/)"' in prompt
     assert MISAKI_ENGLISH_PHONEME_SYMBOLS in prompt
@@ -1161,7 +1171,7 @@ def test_build_pronunciation_prompt_and_filename_sanitizer() -> None:
     empty_book = ParsedBook(title="Empty", author="", file_hash="h0", chapters=[])
     empty_report = scan_book_oov(empty_book, lexicon_lookup=lambda _w: "ok")
     empty_prompt = build_pronunciation_prompt(empty_report)
-    assert "Target override file: data/pronunciations/<book_id>.json" in empty_prompt
+    assert "Target override file: config/pronunciations/<book_id>.json" in empty_prompt
     assert "(None found)" in empty_prompt
 
     assert sanitize_filename_stem("Crime & Punishment: Vol. 1") == "Crime_Punishment_Vol._1"
@@ -1177,11 +1187,23 @@ def test_pronunciation_store_save_book_overrides_atomic_and_validation(
 
     saved = store.save_book_overrides(
         "book1",
-        {" Fyodor ": " [Fyodor](/fjˈoʊdɔɹ/) ", "Blank": "   ", "": "ignored"},
+        {
+            "_book": "Stale Title",
+            "_note": 42,
+            " Fyodor ": " [Fyodor](/fjˈoʊdɔɹ/) ",
+            "Blank": "   ",
+            "": "ignored",
+        },
+        book_title="My Novel",
     )
     assert saved == {"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)"}
-    assert json.loads((pron_dir / "book1.json").read_text(encoding="utf-8")) == saved
-    assert store.apply("Fyodor spoke.", book_id="book1") == "[Fyodor](/fjˈoʊdɔɹ/) spoke."
+    disk_data = json.loads((pron_dir / "book1.json").read_text(encoding="utf-8"))
+    assert list(disk_data.keys()) == ["_book", "Fyodor"]
+    assert disk_data["_book"] == "My Novel"
+    assert (
+        store.apply("Fyodor spoke. _book", book_id="book1")
+        == "[Fyodor](/fjˈoʊdɔɹ/) spoke. _book"
+    )
 
     # Rapid second overwrite updates live cache without needing mtime change
     saved2 = store.save_book_overrides("book1", {"Fyodor": "Fyo-dor"})
@@ -1205,7 +1227,9 @@ def test_bench_cli_oov_sqlite_latest_book_and_prompt_overwrite(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
     monkeypatch.setenv("MIDNIGHT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MIDNIGHT_CONFIG_DIR", str(config_dir))
     db_path = data_dir / "library.db"
     store = LibraryStore(db_path)
 
@@ -1253,13 +1277,13 @@ def test_bench_cli_oov_sqlite_latest_book_and_prompt_overwrite(
         lambda *, british=False: (lambda w: lex.get(w.lower())),
     )
 
-    prompt_file = data_dir / "pronunciations" / "_scan_prompt.txt"
+    prompt_file = config_dir / "pronunciations" / "_scan_prompt.txt"
     assert bench_main(["--latest", "--oov"]) == 0
     _ = capsys.readouterr()
     assert prompt_file.is_file()
     latest_prompt = prompt_file.read_text(encoding="utf-8")
     assert "Book: Second Novel" in latest_prompt
-    assert f"data/pronunciations/{book2.id}.json" in latest_prompt
+    assert f"config/pronunciations/{book2.id}.json" in latest_prompt
     assert "Karamazov" in latest_prompt
     assert "Ivan" in latest_prompt
     assert "ˈIvən" in latest_prompt
@@ -1269,7 +1293,7 @@ def test_bench_cli_oov_sqlite_latest_book_and_prompt_overwrite(
     _ = capsys.readouterr()
     overwritten_prompt = prompt_file.read_text(encoding="utf-8")
     assert "Book: First Novel" in overwritten_prompt
-    assert f"data/pronunciations/{book1.id}.json" in overwritten_prompt
+    assert f"config/pronunciations/{book1.id}.json" in overwritten_prompt
     assert "Dasha" in overwritten_prompt
     assert "Karamazov" not in overwritten_prompt
 
