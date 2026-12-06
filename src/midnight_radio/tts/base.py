@@ -76,6 +76,15 @@ class TTSEngine(Protocol):
 
 
 @runtime_checkable
+class VoiceValidatingEngine(Protocol):
+    """Optional protocol for engines supporting custom voice specs (such as blends)."""
+
+    def validate_voice(self, voice: str) -> Any:
+        """Validate a single voice ID or composite voice specification."""
+        ...
+
+
+@runtime_checkable
 class ModelLifecycleEngine(Protocol):
     """Optional protocol for engines managing downloadable model weights."""
 

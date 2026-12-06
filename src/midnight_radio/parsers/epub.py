@@ -8,7 +8,7 @@ import posixpath
 import re
 import urllib.parse
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -18,6 +18,7 @@ from bs4.element import NamespacedAttribute, PageElement
 from ebooklib import epub
 from lxml import etree
 
+from midnight_radio.chunker.normalize import is_playable
 from midnight_radio.models import (
     Paragraph,
     ParagraphKind,
@@ -34,9 +35,14 @@ _HTML_TAG_RE = re.compile(r"<html\b", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote", "li"})
+_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _CONTAINER_BLOCK_TAGS = frozenset({"blockquote", "li"})
 _NON_SPOKEN_TAGS = frozenset({"script", "style", "nav", "noscript"})
 _TOC_NAV_TYPES = ("toc", "landmarks", "page-list")
+_EXTERNAL_HREF_SCHEMES = ("http://", "https://", "mailto:", "tel:", "ftp://", "javascript:")
+_BARE_FOOTNOTE_TEXT_RE = re.compile(r"^(?:\[\s*\d{1,3}\s*\]|\d{1,3}|[*†‡§]+)$")
+_TERMINAL_PUNCT = frozenset({".", "?", "!", ":", ";", "\u2026"})
+_TRAILING_CLOSERS = "\"'\u201d\u2019\u00bb\u203a)]} \t\r\n"
 
 
 def _collapse_ws(text: str) -> str:
@@ -151,6 +157,42 @@ def _is_footnote_sup(tag: Tag) -> bool:
     if _has_epub_type(tag, "noteref"):
         return True
     return tag.find(lambda t: isinstance(t, Tag) and t.name.lower() == "a") is not None
+
+
+def _is_bare_footnote_link(tag: Tag) -> bool:
+    """Return True for inline <a> markers whose text is purely a short footnote cue."""
+    if tag.name.lower() != "a":
+        return False
+    if any(
+        isinstance(parent, Tag) and parent.name.lower() in _HEADING_TAGS
+        for parent in tag.parents
+    ):
+        return False
+
+    raw_href = tag.get("href")
+    if not isinstance(raw_href, str):
+        return False
+    href = raw_href.strip()
+    if not href or href.lower().startswith(_EXTERNAL_HREF_SCHEMES):
+        return False
+
+    if _has_block_descendant(tag):
+        return False
+    if tag.find(lambda t: isinstance(t, Tag) and t.name.lower() in {"img", "svg"}) is not None:
+        return False
+
+    text = _collapse_ws(_node_inline_text(tag))
+    if not _BARE_FOOTNOTE_TEXT_RE.fullmatch(text):
+        return False
+
+    if "#" not in href:
+        enclosing_li = tag.find_parent(
+            lambda t: isinstance(t, Tag) and t.name.lower() == "li"
+        )
+        if enclosing_li is not None and _collapse_ws(_node_inline_text(enclosing_li)) == text:
+            return False
+
+    return True
 
 
 def _node_inline_text(node: PageElement) -> str:
@@ -320,6 +362,10 @@ def _strip_non_spoken_elements(body: Tag) -> None:
         if el.parent is not None:
             el.decompose()
 
+    for el in list(body.find_all(lambda t: isinstance(t, Tag) and _is_bare_footnote_link(t))):
+        if el.parent is not None:
+            el.decompose()
+
 
 def _extract_standard_paragraphs(body: Tag) -> list[Paragraph]:
     paragraphs: list[Paragraph] = []
@@ -370,6 +416,34 @@ def _extract_standard_paragraphs(body: Tag) -> list[Paragraph]:
 
     _walk(body, None)
     return paragraphs
+
+
+def _ends_with_terminal_punct(text: str) -> bool:
+    core = text.rstrip(_TRAILING_CLOSERS)
+    return bool(core) and core[-1] in _TERMINAL_PUNCT
+
+
+def reflow_paragraphs(paragraphs: Sequence[Paragraph]) -> list[Paragraph]:
+    """Merge consecutive playable body ``p`` paragraphs split mid-sentence."""
+    merged: list[Paragraph] = []
+    for para in paragraphs:
+        if merged:
+            prev = merged[-1]
+            if (
+                prev.kind == "p"
+                and para.kind == "p"
+                and is_playable(prev.text)
+                and is_playable(para.text)
+                and not _ends_with_terminal_punct(prev.text)
+            ):
+                merged[-1] = Paragraph(
+                    index=prev.index,
+                    kind="p",
+                    text=f"{prev.text} {para.text}",
+                )
+                continue
+        merged.append(Paragraph(index=len(merged), kind=para.kind, text=para.text))
+    return merged
 
 
 def _extract_fallback_paragraphs(body: Tag) -> list[Paragraph]:
@@ -432,7 +506,9 @@ def _extract_document_paragraphs(raw_bytes: bytes) -> tuple[list[Paragraph], str
     if has_semantic_nav and not any(not p.is_heading for p in paragraphs):
         return [], doc_title
 
-    if not paragraphs:
+    if paragraphs:
+        paragraphs = reflow_paragraphs(paragraphs)
+    else:
         paragraphs = _extract_fallback_paragraphs(body)
         if has_semantic_nav and len(paragraphs) <= 1:
             return [], doc_title

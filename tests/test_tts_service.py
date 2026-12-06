@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 from midnight_radio.tts import (
+    CURATED_BASE_ENGLISH_VOICES,
+    CURATED_BLEND_VOICES,
     CURATED_ENGLISH_VOICES,
     KOKORO_MAX_PHONEMES,
     MODEL_FILENAME,
@@ -30,9 +32,12 @@ from midnight_radio.tts import (
     TTSEngine,
     TTSService,
     VoiceInfo,
+    is_british_voice,
     make_audio_cache_key,
+    parse_voice_spec,
     pcm_to_wav_bytes,
     split_phoneme_segments,
+    validate_voice_spec,
 )
 from midnight_radio.tts import (
     kokoro as kokoro_module,
@@ -529,3 +534,143 @@ def test_tts_service_background_download_lifecycle() -> None:
         assert "Simulated download failure" in str(info["error"])
 
     asyncio.run(_run())
+
+
+def test_voice_blend_parsing_validation_and_accent_selection() -> None:
+    assert parse_voice_spec("af_heart") == (("af_heart", 1.0),)
+
+    parsed_two = parse_voice_spec("af_heart:0.6+af_bella:0.4")
+    assert parsed_two[0][0] == "af_heart"
+    assert parsed_two[1][0] == "af_bella"
+    assert math.isclose(parsed_two[0][1], 0.6)
+    assert math.isclose(parsed_two[1][1], 0.4)
+
+    # Arbitrary positive weights normalize cleanly and duplicate components sum
+    parsed_norm = parse_voice_spec("af_heart:1 + bf_emma:2 + af_heart:1")
+    assert parsed_norm[0][0] == "af_heart"
+    assert parsed_norm[1][0] == "bf_emma"
+    assert math.isclose(parsed_norm[0][1], 0.5)
+    assert math.isclose(parsed_norm[1][1], 0.5)
+
+    assert len(CURATED_BLEND_VOICES) >= 2
+    assert len(CURATED_ENGLISH_VOICES) == len(CURATED_BASE_ENGLISH_VOICES) + len(
+        CURATED_BLEND_VOICES
+    )
+    assert {v.id for v in CURATED_BLEND_VOICES} >= {
+        "af_heart:0.6+af_bella:0.4",
+        "bm_george:0.6+bm_fable:0.4",
+    }
+
+    assert is_british_voice("af_heart:0.6+af_bella:0.4") is False
+    assert is_british_voice("bm_george:0.6+bm_fable:0.4") is True
+    assert is_british_voice("bf_emma:0.6+af_heart:0.4") is True
+    assert is_british_voice("bf_emma:0.3+af_heart:0.7") is False
+
+    for bad_spec in (
+        "",
+        "   ",
+        "af heart",
+        "af_heart:0.5",
+        "af_heart:0.5+",
+        "+af_bella:0.5",
+        "af_heart:0+af_bella:1",
+        "af_heart:-0.2+af_bella:1",
+        "af_heart:nan+af_bella:1",
+        "af_heart:inf+af_bella:1",
+        "af_heart:abc+af_bella:1",
+        "af_heart:0.5:1+af_bella:0.5",
+        "xx_unknown:0.5+af_heart:0.5",
+    ):
+        with pytest.raises(InvalidVoiceError):
+            validate_voice_spec(bad_spec)
+
+
+def test_kokoro_engine_blended_embedding_synthesis_and_service(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
+    (models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
+
+    style_heart = np.full((1, 256), 1.0, dtype=np.float32)
+    style_bella = np.full((1, 256), 3.0, dtype=np.float32)
+    style_george = np.full((1, 256), 5.0, dtype=np.float32)
+    style_fable = np.full((1, 256), 7.0, dtype=np.float32)
+
+    styles = {
+        "af_heart": style_heart,
+        "af_bella": style_bella,
+        "bm_george": style_george,
+        "bm_fable": style_fable,
+    }
+    create_calls: list[tuple[str, object, float, bool]] = []
+
+    class _FakeG2P:
+        def __init__(self, british: bool) -> None:
+            self.british = british
+
+        def __call__(self, text: str) -> tuple[str, list[str]]:
+            return (f"{'uk' if self.british else 'us'}:{text}", [])
+
+    class _FakeKokoro:
+        def get_voices(self) -> list[str]:
+            return ["af_heart", "af_bella", "bm_george", "bm_fable"]
+
+        def get_voice_style(self, name: str) -> np.ndarray:
+            return styles[name]
+
+        def create(
+            self,
+            text: str,
+            voice: object,
+            speed: float = 1.0,
+            is_phonemes: bool = False,
+        ) -> tuple[np.ndarray, int]:
+            create_calls.append((text, voice, speed, is_phonemes))
+            return np.full(120, 0.2, dtype=np.float32), 24_000
+
+    engine = KokoroEngine(
+        models_dir=models_dir,
+        kokoro_factory=lambda _m, _v: _FakeKokoro(),
+        g2p_factory=lambda british: _FakeG2P(british),
+    )
+
+    # Blend 3:1 between af_heart (1.0) and bm_george (5.0) -> 0.75*1 + 0.25*5 = 2.0, US accent
+    wav_us, sr_us = engine.synthesize("Test US blend.", "af_heart:3+bm_george:1", 1.0)
+    assert sr_us == 24_000
+    assert _read_wav_info(wav_us)[3] == 120
+    phonemes_us, voice_vec_us, _spd, _is_ph = create_calls[-1]
+    assert phonemes_us.startswith("us:")
+    assert isinstance(voice_vec_us, np.ndarray)
+    assert voice_vec_us.dtype == np.float32
+    assert voice_vec_us.shape == (1, 256)
+    assert np.allclose(voice_vec_us, np.full((1, 256), 2.0, dtype=np.float32))
+
+    # Dominant UK component selects british=True G2P
+    engine.synthesize("Test UK blend.", "bm_george:0.6+af_heart:0.4", 1.15)
+    phonemes_uk, voice_vec_uk, spd_uk, _is_ph2 = create_calls[-1]
+    assert phonemes_uk.startswith("uk:")
+    assert spd_uk == 1.15
+    assert isinstance(voice_vec_uk, np.ndarray)
+    assert np.allclose(voice_vec_uk, np.full((1, 256), 3.4, dtype=np.float32))
+
+    # list_voices keeps blend presets whose components are loaded and drops incomplete ones
+    available_ids = {v.id for v in engine.list_voices()}
+    assert "af_heart:0.6+af_bella:0.4" in available_ids
+    assert "bm_george:0.6+bm_fable:0.4" in available_ids
+    assert "bf_emma:0.6+bf_isabella:0.4" not in available_ids
+
+    # Unloaded component in a custom blend fails clearly
+    with pytest.raises(InvalidVoiceError):
+        engine.synthesize("Missing voice.", "af_heart:0.5+bf_emma:0.5", 1.0)
+
+    # TTSService accepts both curated presets and arbitrary blends via VoiceValidatingEngine
+    async def _run_service() -> None:
+        service = TTSService(engine, cache_size=4)
+        w1, s1 = await service.synthesize("Hello blend.", "af_heart:0.6+af_bella:0.4", 1.0)
+        w2, s2 = await service.synthesize("Custom blend.", "af_heart:0.7+bm_fable:0.3", 1.0)
+        assert s1 == 24_000 and len(w1) > 44
+        assert s2 == 24_000 and len(w2) > 44
+        with pytest.raises(InvalidVoiceError):
+            await service.synthesize("Bad blend.", "af_heart:0.5", 1.0)
+
+    asyncio.run(_run_service())

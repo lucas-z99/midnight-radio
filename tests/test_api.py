@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import threading
 import wave
 from pathlib import Path
@@ -16,8 +18,12 @@ from fastapi.testclient import TestClient
 from midnight_radio.config import AppConfig
 from midnight_radio.main import create_app
 from midnight_radio.tts import (
+    CURATED_BLEND_VOICES,
     CURATED_ENGLISH_VOICES,
+    MODEL_FILENAME,
+    VOICES_FILENAME,
     InvalidVoiceError,
+    KokoroEngine,
     ModelNotReadyError,
     ModelStatus,
     VoiceInfo,
@@ -448,4 +454,158 @@ def test_audio_endpoint_caching_validation_disconnect_and_zero_disk_wavs(
         assert missing_engine.download_calls == 0
 
     # Zero audio files written anywhere on disk
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    engine = FakeTTSEngine(ready=True)
+    app = create_app(cfg, engine=engine, static_dir=tmp_path / "empty_web")
+
+    book = epub.EpubBook()
+    book.set_identifier("id-pron-api")
+    book.set_title("Pronunciation Test")
+    book.set_language("en")
+    ch0 = epub.EpubHtml(title="One", file_name="ch0.xhtml", lang="en")
+    ch0.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body><p>Fyodor visited Mitya in Moscow.</p></body>"
+        "</html>"
+    )
+    book.add_item(ch0)
+    book.add_item(epub.EpubNcx())
+    book.spine = [ch0]
+    buf = io.BytesIO()
+    epub.write_epub(buf, book, options={"raise_exceptions": True})
+
+    with TestClient(app) as client:
+        book_id = client.post(
+            "/api/books",
+            files={"file": ("pron.epub", buf.getvalue(), "application/epub+zip")},
+        ).json()["book"]["id"]
+
+        # Without overrides: display_text untouched, engine receives original tts_text
+        chunks_before = client.get(f"/api/books/{book_id}/chapters/0").json()
+        assert chunks_before[0]["display_text"] == "Fyodor visited Mitya in Moscow."
+
+        resp1 = client.get(f"/api/books/{book_id}/chapters/0/chunks/0/audio")
+        assert resp1.status_code == 200
+        assert engine.calls[-1][0] == "Fyodor visited Mitya in Moscow."
+
+        # Add global.json -> immediately takes effect without restarting app
+        cfg.pronunciations_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.pronunciations_dir / "global.json").write_text(
+            json.dumps({"Fyodor": "Fyoh-dor", "Mitya": "Meet-ya"}),
+            encoding="utf-8",
+        )
+        resp2 = client.get(f"/api/books/{book_id}/chapters/0/chunks/0/audio")
+        assert resp2.status_code == 200
+        assert engine.calls[-1][0] == "Fyoh-dor visited Meet-ya in Moscow."
+
+        # Add book-specific override -> overrides global + supports Misaki inline syntax
+        book_json = cfg.pronunciations_dir / f"{book_id}.json"
+        book_json.write_text(
+            json.dumps({"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)"}),
+            encoding="utf-8",
+        )
+        resp3 = client.get(f"/api/books/{book_id}/chapters/0/chunks/0/audio")
+        assert resp3.status_code == 200
+        assert engine.calls[-1][0] == "[Fyodor](/fjˈoʊdɔɹ/) visited Meet-ya in Moscow."
+
+        # Edit book JSON again -> busts LRU cache immediately
+        st = book_json.stat()
+        book_json.write_text(
+            json.dumps({"Fyodor": "Fyo-dor", "Mitya": "Mee-tyah"}),
+            encoding="utf-8",
+        )
+        os.utime(book_json, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        resp4 = client.get(f"/api/books/{book_id}/chapters/0/chunks/0/audio")
+        assert resp4.status_code == 200
+        assert engine.calls[-1][0] == "Fyo-dor visited Mee-tyah in Moscow."
+
+        # Reader display_text stays untouched throughout
+        chunks_after = client.get(f"/api/books/{book_id}/chapters/0").json()
+        assert chunks_after[0]["display_text"] == "Fyodor visited Mitya in Moscow."
+
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg.models_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
+    (cfg.models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
+
+    create_calls: list[tuple[str, object, float]] = []
+
+    class _FakeG2P:
+        def __init__(self, british: bool) -> None:
+            self.british = british
+
+        def __call__(self, text: str) -> tuple[str, list[str]]:
+            return (f"{'uk' if self.british else 'us'}:{text}", [])
+
+    class _FakeKokoro:
+        def get_voices(self) -> list[str]:
+            return ["af_heart", "af_bella", "bm_george", "bm_fable", "bf_emma", "bf_isabella"]
+
+        def get_voice_style(self, name: str) -> np.ndarray:
+            val = 1.0 if name == "af_heart" else 3.0
+            return np.full((1, 256), val, dtype=np.float32)
+
+        def create(
+            self,
+            text: str,
+            voice: object,
+            speed: float = 1.0,
+            is_phonemes: bool = False,
+        ) -> tuple[np.ndarray, int]:
+            create_calls.append((text, voice, speed))
+            return np.full(120, 0.15, dtype=np.float32), 24_000
+
+    kokoro_engine = KokoroEngine(
+        models_dir=cfg.models_dir,
+        kokoro_factory=lambda _m, _v: _FakeKokoro(),
+        g2p_factory=lambda british: _FakeG2P(british),
+    )
+    app = create_app(cfg, engine=kokoro_engine, static_dir=tmp_path / "empty_web")
+    epub_bytes = _build_sample_epub_bytes(title="Voice Blend Book")
+
+    with TestClient(app) as client:
+        voices_resp = client.get("/api/voices")
+        assert voices_resp.status_code == 200
+        voice_ids = {item["id"] for item in voices_resp.json()}
+        for preset in CURATED_BLEND_VOICES:
+            assert preset.id in voice_ids
+
+        book_id = client.post(
+            "/api/books",
+            files={"file": ("blend.epub", epub_bytes, "application/epub+zip")},
+        ).json()["book"]["id"]
+
+        blend_resp = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/0/audio",
+            params={"voice": "af_heart:0.6+af_bella:0.4", "speed": 1.0},
+        )
+        assert blend_resp.status_code == 200
+        assert blend_resp.headers["content-type"].startswith("audio/wav")
+        assert len(create_calls) == 1
+        blended_vec = create_calls[0][1]
+        assert isinstance(blended_vec, np.ndarray)
+        assert np.allclose(blended_vec, np.full((1, 256), 1.8, dtype=np.float32))
+
+        bad_blend = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/0/audio",
+            params={"voice": "af_heart:0.5", "speed": 1.0},
+        )
+        assert bad_blend.status_code == 400
+
+        unknown_blend = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/0/audio",
+            params={"voice": "xx_missing:0.5+af_heart:0.5", "speed": 1.0},
+        )
+        assert unknown_blend.status_code == 400
+
     assert list(tmp_path.rglob("*.wav")) == []

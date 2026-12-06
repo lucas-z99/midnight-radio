@@ -5,15 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from midnight_radio.chunker.config import ChunkerConfig
+from midnight_radio.chunker.normalize import normalize_for_tts
 from midnight_radio.chunker.packer import (
     BookOutlierSummary,
     ChapterOutlierSummary,
@@ -26,6 +29,16 @@ from midnight_radio.parsers import BookParseError, EpubParser
 
 KOKORO_PHONEME_LIMIT = 510
 KOKORO_PHONEME_WARN_THRESHOLD = 460
+DEFAULT_OOV_LIMIT = 25
+
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*", re.UNICODE)
+_ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDM]+$")
+
+
+class WordKnownChecker(Protocol):
+    """Predicate returning True when a token is covered by the pronunciation lexicon."""
+
+    def __call__(self, word: str) -> bool: ...
 
 
 class PhonemeCounter(Protocol):
@@ -204,6 +217,47 @@ class BenchmarkResult:
             ),
         }
         return data
+
+
+@dataclass(frozen=True)
+class OovWord:
+    """Out-of-vocabulary word aggregated with its occurrence count."""
+
+    word: str
+    count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize OOV word entry for JSON output."""
+        return {"word": self.word, "count": self.count}
+
+
+@dataclass(frozen=True)
+class OovReport:
+    """Summary of out-of-vocabulary words scanned from an EPUB."""
+
+    book_title: str
+    chapters_analyzed: int
+    total_words: int
+    unique_words: int
+    total_oov_occurrences: int
+    unique_oov_words: int
+    top_words: list[OovWord]
+    limit: int
+    british: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize OOV report for JSON output."""
+        return {
+            "book_title": self.book_title,
+            "chapters_analyzed": self.chapters_analyzed,
+            "total_words": self.total_words,
+            "unique_words": self.unique_words,
+            "total_oov_occurrences": self.total_oov_occurrences,
+            "unique_oov_words": self.unique_oov_words,
+            "limit": self.limit,
+            "british": self.british,
+            "top_words": [item.to_dict() for item in self.top_words],
+        }
 
 
 def parse_config_spec(spec: str) -> ChunkerConfig:
@@ -572,6 +626,166 @@ def format_benchmark_report(
     return "\n".join(lines)
 
 
+def build_misaki_lexicon_checker(*, british: bool = False) -> WordKnownChecker:
+    """Build a memoized predicate checking words against ``misaki[en]``'s lexicon."""
+    from misaki.en import Lexicon, TokenContext
+
+    lex = Lexicon(british)
+    ctx = TokenContext()
+    memo: dict[str, bool] = {}
+
+    def _is_known(word: str) -> bool:
+        cached = memo.get(word)
+        if cached is not None:
+            return cached
+
+        if word.isupper() and len(word) > 3:
+            if _ROMAN_NUMERAL_RE.fullmatch(word):
+                known = True
+            else:
+                known = (
+                    lex.get_word(word.lower(), "NN", None, ctx)[0] is not None
+                    or lex.get_word(word.capitalize(), "NN", None, ctx)[0] is not None
+                )
+        else:
+            known = lex.get_word(word, "NN", None, ctx)[0] is not None
+
+        memo[word] = known
+        return known
+
+    return _is_known
+
+
+def _build_oov_checker(*, british: bool = False) -> WordKnownChecker:
+    return build_misaki_lexicon_checker(british=british)
+
+
+def _surface_rank(item: tuple[str, int]) -> tuple[int, int, str]:
+    form, freq = item
+    if form.isupper():
+        case_pref = 2
+    elif form.islower():
+        case_pref = 1
+    else:
+        case_pref = 0
+    return (-freq, case_pref, form)
+
+
+def scan_book_oov(
+    book: ParsedBook,
+    *,
+    chapter_indices: Sequence[int] | None = None,
+    limit: int = DEFAULT_OOV_LIMIT,
+    british: bool = False,
+    word_known: WordKnownChecker | None = None,
+) -> OovReport:
+    """Scan normalized chapter text and return top out-of-vocabulary words."""
+    if isinstance(limit, bool) or limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit!r}")
+
+    selected = _select_chapters(book, chapter_indices)
+    checker = (
+        word_known
+        if word_known is not None
+        else build_misaki_lexicon_checker(british=british)
+    )
+
+    total_words = 0
+    unique_words: set[str] = set()
+    oov_counts: Counter[str] = Counter()
+    surface_counts: dict[str, Counter[str]] = {}
+
+    for chapter in selected:
+        for paragraph in chapter.paragraphs:
+            tts_text = normalize_for_tts(paragraph.text, kind=paragraph.kind)
+            if not tts_text:
+                continue
+            for match in _WORD_TOKEN_RE.finditer(tts_text):
+                token = match.group(0).strip("'")
+                if not token:
+                    continue
+                total_words += 1
+                unique_words.add(token.lower())
+                if checker(token):
+                    continue
+
+                candidate = token
+                if len(token) > 2 and (token.endswith("'s") or token.endswith("'S")):
+                    base = token[:-2]
+                    if checker(base):
+                        continue
+                    candidate = base
+
+                key = candidate.lower()
+                oov_counts[key] += 1
+                bucket = surface_counts.setdefault(key, Counter())
+                bucket[candidate] += 1
+
+    all_oov: list[OovWord] = []
+    for key, count in oov_counts.items():
+        display_word = min(surface_counts[key].items(), key=_surface_rank)[0]
+        all_oov.append(OovWord(word=display_word, count=count))
+
+    all_oov.sort(key=lambda item: (-item.count, item.word.lower(), item.word))
+    top_words = all_oov[:limit]
+
+    return OovReport(
+        book_title=book.title,
+        chapters_analyzed=len(selected),
+        total_words=total_words,
+        unique_words=len(unique_words),
+        total_oov_occurrences=sum(oov_counts.values()),
+        unique_oov_words=len(oov_counts),
+        top_words=top_words,
+        limit=limit,
+        british=british,
+    )
+
+
+def format_oov_report(report: OovReport) -> str:
+    """Format an OOV scan summary and top-words table for terminal output."""
+    accent = "en-gb" if report.british else "en-us"
+    lines: list[str] = [
+        f"Midnight Radio OOV Lexicon Scan — {report.book_title}",
+        f"Chapters analyzed: {report.chapters_analyzed} | Accent: {accent}",
+        (
+            f"Words scanned: {report.total_words} ({report.unique_words} unique) | "
+            f"OOV occurrences: {report.total_oov_occurrences} ({report.unique_oov_words} unique)"
+        ),
+        "",
+    ]
+
+    if not report.top_words:
+        lines.append("No out-of-vocabulary words found.")
+        return "\n".join(lines)
+
+    headers = ("Rank", "Word", "Count")
+    rows = [
+        (str(idx), item.word, str(item.count))
+        for idx, item in enumerate(report.top_words, start=1)
+    ]
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in rows))
+        for col in range(len(headers))
+    ]
+    lines.append(
+        f"{headers[0].rjust(widths[0])} | {headers[1].ljust(widths[1])} | "
+        f"{headers[2].rjust(widths[2])}"
+    )
+    lines.append("-+-".join("-" * widths[col] for col in range(len(headers))))
+    for rank, word, count in rows:
+        lines.append(
+            f"{rank.rjust(widths[0])} | {word.ljust(widths[1])} | {count.rjust(widths[2])}"
+        )
+
+    lines.append("")
+    lines.append(
+        "Tip: Add overrides to data/pronunciations/global.json "
+        "or data/pronunciations/<book_id>.json."
+    )
+    return "\n".join(lines)
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="midnight_radio.chunker.bench",
@@ -647,6 +861,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override Kokoro model directory (defaults to MIDNIGHT_MODEL_DIR or data/models)",
     )
+    parser.add_argument(
+        "--oov",
+        action="store_true",
+        help="Scan EPUB words against misaki[en]'s lexicon and print top OOV words",
+    )
+    parser.add_argument(
+        "--oov-limit",
+        type=int,
+        default=DEFAULT_OOV_LIMIT,
+        help=f"Maximum number of OOV words printed with --oov (default: {DEFAULT_OOV_LIMIT})",
+    )
     return parser
 
 
@@ -660,12 +885,11 @@ def _build_kokoro_hooks(
     if not enable_phonemes and not enable_audio:
         return None, None
 
-    from midnight_radio.tts import InvalidVoiceError, KokoroEngine, ModelNotReadyError
+    from midnight_radio.tts import KokoroEngine, ModelNotReadyError
 
     engine = KokoroEngine(models_dir=model_dir)
     cleaned_voice = voice.strip()
-    if not cleaned_voice or cleaned_voice not in {v.id for v in engine.list_voices()}:
-        raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
+    engine.validate_voice(cleaned_voice)
 
     if enable_audio and not engine.models_present():
         raise ModelNotReadyError(
@@ -699,6 +923,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.sample_dir is not None and args.audio_samples == 0:
         print("--sample-dir requires --audio-samples > 0", file=sys.stderr)
         return 2
+    if args.oov_limit < 1:
+        print("--oov-limit must be >= 1", file=sys.stderr)
+        return 2
     if not math.isfinite(args.speed) or not (MIN_SPEED <= args.speed <= MAX_SPEED):
         print(
             f"--speed must be between {MIN_SPEED} and {MAX_SPEED}, got {args.speed!r}",
@@ -731,6 +958,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Invalid --chapters: {exc}", file=sys.stderr)
         return 2
+
+    if args.oov:
+        from midnight_radio.tts import TTSError, is_british_voice, validate_voice_spec
+
+        try:
+            validate_voice_spec(args.voice)
+            british = is_british_voice(args.voice)
+        except TTSError as exc:
+            print(f"Invalid --voice: {exc}", file=sys.stderr)
+            return 2
+
+        checker = _build_oov_checker(british=british)
+        report = scan_book_oov(
+            book,
+            chapter_indices=chapter_indices,
+            limit=args.oov_limit,
+            british=british,
+            word_known=checker,
+        )
+        if args.as_json:
+            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(format_oov_report(report))
+        return 0
 
     from midnight_radio.tts import TTSError
 

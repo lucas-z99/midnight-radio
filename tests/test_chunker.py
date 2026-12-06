@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,8 @@ from midnight_radio.chunker import (
     ENV_MAX_CHUNK_CHARS,
     ENV_TARGET_CHUNK_CHARS,
     ChunkerConfig,
+    PronunciationStore,
+    apply_pronunciation_overrides,
     chunk_chapter,
     chunk_chapter_with_outliers,
     format_outlier_summary,
@@ -27,9 +30,12 @@ from midnight_radio.chunker import (
 from midnight_radio.chunker.bench import (
     KOKORO_PHONEME_LIMIT,
     benchmark_book,
+    build_misaki_lexicon_checker,
     format_benchmark_report,
+    format_oov_report,
     parse_chapter_selection,
     parse_config_spec,
+    scan_book_oov,
 )
 from midnight_radio.chunker.bench import (
     main as bench_main,
@@ -792,3 +798,211 @@ def test_bench_parsers_hooks_and_cli(
     assert len(json_out["results"]) == 1
     assert json_out["results"][0]["chapters_analyzed"] == 1
     assert json_out["results"][0]["outliers"]["hard_split_sentence_count"] >= 1
+
+
+# --- Live Pronunciation Overrides ---
+
+
+def test_apply_pronunciation_overrides_case_boundaries_and_misaki_syntax() -> None:
+    overrides = {
+        "Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)",
+        "Fyodor Pavlovich": "[Fyodor Pavlovich](/fjˈoʊdɔɹ pˈɑːvləvɪtʃ/)",
+        "kopeck": "koh-peck",
+        "US": "U.S.",
+        "Polish": "Poh-lish",
+        "a": "b",
+        "b": "c",
+    }
+    text = (
+        "Fyodor met Fyodor Pavlovich and FYODOR's brother Fyodorov. "
+        "One kopeck, Kopeck, KOPECK. Keep us in the US, Polish vs polish. "
+        "Already [Fyodor](/kˈʌstəm/). Letters a and b."
+    )
+    applied = apply_pronunciation_overrides(text, overrides)
+    assert applied == (
+        "[Fyodor](/fjˈoʊdɔɹ/) met [Fyodor Pavlovich](/fjˈoʊdɔɹ pˈɑːvləvɪtʃ/) "
+        "and [Fyodor](/fjˈoʊdɔɹ/)'s brother Fyodorov. "
+        "One koh-peck, Koh-peck, koh-peck. Keep us in the U.S., Poh-lish vs polish. "
+        "Already [Fyodor](/kˈʌstəm/). Letters b and c."
+    )
+
+
+def test_pronunciation_store_precedence_mtime_cache_and_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pron_dir = tmp_path / "pronunciations"
+    store = PronunciationStore(pron_dir)
+
+    # Missing directory/files safely return empty and leave text untouched
+    assert store.get_overrides("book1") == {}
+    assert store.apply("Fyodor walked.", book_id="book1") == "Fyodor walked."
+
+    pron_dir.mkdir()
+    global_path = pron_dir / "global.json"
+    book_path = pron_dir / "book1.json"
+
+    global_path.write_text(
+        json.dumps({"Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}),
+        encoding="utf-8",
+    )
+    book_path.write_text(
+        json.dumps({"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)", "Mitya": "Meet-ya"}),
+        encoding="utf-8",
+    )
+
+    assert store.get_overrides("book1") == {
+        "Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)",
+        "kopeck": "koh-peck",
+        "Mitya": "Meet-ya",
+    }
+    assert store.apply("Fyodor paid Mitya a kopeck.", book_id="book1") == (
+        "[Fyodor](/fjˈoʊdɔɹ/) paid Meet-ya a koh-peck."
+    )
+    # Path traversal or 'global' book_id falls back to global-only overrides
+    assert store.get_overrides("../secret") == {"Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}
+    assert store.get_overrides("global") == {"Fyodor": "Fyoh-dor", "kopeck": "koh-peck"}
+
+    # Unchanged files use cached data without reading disk again
+    read_calls = 0
+    orig_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    assert store.apply("Fyodor paid Mitya a kopeck.", book_id="book1") == (
+        "[Fyodor](/fjˈoʊdɔɹ/) paid Meet-ya a koh-peck."
+    )
+    assert read_calls == 0
+
+    # Editing JSON + bumping mtime reloads live without recreating store
+    monkeypatch.undo()
+    stat_before = book_path.stat()
+    book_path.write_text(json.dumps({"Mitya": "Mee-tyah"}), encoding="utf-8")
+    os.utime(book_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 5_000_000))
+    assert store.apply("Fyodor paid Mitya.", book_id="book1") == "Fyoh-dor paid Mee-tyah."
+
+    # Invalid JSON degrades gracefully and recovers on next valid write
+    stat_bad = book_path.stat()
+    book_path.write_text("{not valid json", encoding="utf-8")
+    os.utime(book_path, ns=(stat_bad.st_atime_ns, stat_bad.st_mtime_ns + 5_000_000))
+    assert store.apply("Fyodor paid Mitya.", book_id="book1") == "Fyoh-dor paid Mitya."
+
+    stat_recover = book_path.stat()
+    book_path.write_text(json.dumps({"Mitya": "Mit-ya"}), encoding="utf-8")
+    os.utime(book_path, ns=(stat_recover.st_atime_ns, stat_recover.st_mtime_ns + 5_000_000))
+    assert store.apply("Fyodor paid Mitya.", book_id="book1") == "Fyoh-dor paid Mit-ya."
+
+    # Deleting file invalidates cached overrides cleanly
+    book_path.unlink()
+    assert store.apply("Fyodor paid Mitya.", book_id="book1") == "Fyoh-dor paid Mitya."
+
+
+# --- OOV Scanner ---
+
+
+def test_oov_scanner_lexicon_and_bench_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    book = ParsedBook(
+        title="OOV Sample",
+        author="Author",
+        file_hash="hash-oov",
+        chapters=[
+            ParsedChapter(
+                chapter_index=0,
+                title="Ch 1",
+                paragraphs=[
+                    Paragraph(index=0, kind="h1", text="FYODOR AND ALYOSHA"),
+                    Paragraph(
+                        index=1,
+                        kind="p",
+                        text=(
+                            "Fyodor's friend Alyosha met Fyodor and Mitya. "
+                            "Well-known Smerdyakov paid a kopeck, kopeck."
+                        ),
+                    ),
+                    Paragraph(index=2, kind="p", text="* * *"),
+                ],
+            ),
+            ParsedChapter(
+                chapter_index=1,
+                title="Ch 2",
+                paragraphs=[
+                    Paragraph(index=0, kind="p", text="Alyosha walked with Zosima."),
+                ],
+            ),
+        ],
+    )
+
+    known_words = {"and", "friend", "met", "well", "known", "paid", "a", "walked", "with"}
+    report = scan_book_oov(
+        book,
+        limit=3,
+        word_known=lambda w: w.lower() in known_words,
+    )
+    assert report.chapters_analyzed == 2
+    assert report.unique_oov_words == 6
+    # Fyodor (h1 FYODOR + Fyodor's + Fyodor = 3), Alyosha (3), kopeck (2)
+    assert [(item.word, item.count) for item in report.top_words] == [
+        ("Alyosha", 3),
+        ("Fyodor", 3),
+        ("kopeck", 2),
+    ]
+    formatted = format_oov_report(report)
+    assert "Midnight Radio OOV Lexicon Scan" in formatted
+    assert "Alyosha" in formatted
+    assert "data/pronunciations/global.json" in formatted
+
+    # Chapter selection restricts scan scope
+    ch1_only = scan_book_oov(
+        book,
+        chapter_indices=[1],
+        limit=10,
+        word_known=lambda w: w.lower() in known_words,
+    )
+    assert [(item.word, item.count) for item in ch1_only.top_words] == [
+        ("Alyosha", 1),
+        ("Zosima", 1),
+    ]
+
+    with pytest.raises(ValueError):
+        scan_book_oov(book, limit=0, word_known=lambda w: True)
+
+    # Real misaki[en] offline lexicon check (no spaCy / ONNX / audio synthesis)
+    misaki_checker = build_misaki_lexicon_checker(british=False)
+    assert misaki_checker("chapter") is True
+    assert misaki_checker("CHAPTER") is True
+    assert misaki_checker("IV") is True
+    assert misaki_checker("USA") is True
+    assert misaki_checker("Fyodor") is False
+    assert misaki_checker("FYODOR") is False
+    assert misaki_checker("Karamazov") is False
+
+    # CLI --oov and --oov-limit with mocked checker
+    epub_path = _write_test_epub(tmp_path / "oov_cli.epub")
+    import midnight_radio.chunker.bench as bench_module
+
+    monkeypatch.setattr(
+        bench_module,
+        "_build_oov_checker",
+        lambda *, british=False: (lambda w: w.lower() in {"chapter", "in", "it", "was"}),
+    )
+
+    assert bench_main([str(epub_path), "--oov", "--oov-limit", "5"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "Midnight Radio OOV Lexicon Scan" in cli_out
+    assert "Rank | Word" in cli_out
+
+    assert bench_main([str(epub_path), "--oov", "--oov-limit", "3", "--json"]) == 0
+    oov_json = json.loads(capsys.readouterr().out)
+    assert oov_json["limit"] == 3
+    assert len(oov_json["top_words"]) == 3
+
+    assert bench_main([str(epub_path), "--oov", "--oov-limit", "0"]) == 2
+    assert bench_main([str(epub_path), "--oov", "--voice", "xx_bad"]) == 2

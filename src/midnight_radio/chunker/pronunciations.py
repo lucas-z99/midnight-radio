@@ -1,0 +1,230 @@
+"""Case-aware pronunciation overrides and mtime-cached JSON dictionary store."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import stat
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+MISAKI_INLINE_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]*\)")
+
+_FileSignature = tuple[int, int] | None
+
+
+def _clean_overrides(overrides: Mapping[str, str]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_value in overrides.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            continue
+        key = raw_key.strip()
+        value = raw_value.strip()
+        if key and value:
+            cleaned[key] = value
+    return cleaned
+
+
+@dataclass(frozen=True)
+class _CompiledOverrides:
+    pattern: re.Pattern[str]
+    exact_map: dict[str, str]
+    lower_map: dict[str, str]
+    proper_upper_map: dict[str, str]
+
+    def apply(self, text: str) -> str:
+        if not text:
+            return text
+
+        def _replace(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if MISAKI_INLINE_LINK_RE.fullmatch(token) and token not in self.exact_map:
+                return token
+            if token in self.exact_map:
+                return self.exact_map[token]
+
+            lowered = token.lower()
+            if token.isupper() and lowered in self.proper_upper_map:
+                return self.proper_upper_map[lowered]
+
+            if lowered in self.lower_map:
+                rep = self.lower_map[lowered]
+                if MISAKI_INLINE_LINK_RE.search(rep):
+                    return rep
+                if token[0].isupper() and not token.isupper() and rep[0].islower():
+                    return rep[0].upper() + rep[1:]
+                return rep
+
+            return token
+
+        return self.pattern.sub(_replace, text)
+
+
+def _compile_overrides(overrides: Mapping[str, str]) -> _CompiledOverrides | None:
+    cleaned = _clean_overrides(overrides)
+    if not cleaned:
+        return None
+
+    exact_map: dict[str, str] = dict(cleaned)
+    lower_map: dict[str, str] = {}
+    proper_upper_map: dict[str, str] = {}
+    alternatives: list[str] = [MISAKI_INLINE_LINK_RE.pattern]
+
+    ordered_keys = sorted(
+        cleaned.keys(),
+        key=lambda k: (-len(k), 0 if k != k.lower() else 1, k),
+    )
+
+    for key in ordered_keys:
+        val = cleaned[key]
+        prefix = r"(?<!\w)" if (key[0].isalnum() or key[0] == "_") else ""
+        suffix = r"(?!\w)" if (key[-1].isalnum() or key[-1] == "_") else ""
+
+        if key == key.lower() and key != key.upper():
+            lower_map[key] = val
+            alternatives.append(f"{prefix}(?i:{re.escape(key)}){suffix}")
+        elif key == key.upper() and key != key.lower():
+            alternatives.append(f"{prefix}{re.escape(key)}{suffix}")
+        elif key[0].isupper():
+            proper_upper_map[key.lower()] = val
+            alternatives.append(f"{prefix}(?:{re.escape(key)}|{re.escape(key.upper())}){suffix}")
+        else:
+            alternatives.append(f"{prefix}{re.escape(key)}{suffix}")
+
+    pattern = re.compile("|".join(alternatives))
+    return _CompiledOverrides(
+        pattern=pattern,
+        exact_map=exact_map,
+        lower_map=lower_map,
+        proper_upper_map=proper_upper_map,
+    )
+
+
+def apply_pronunciation_overrides(text: str, overrides: Mapping[str, str]) -> str:
+    """Apply case-aware word-boundary pronunciation overrides in a single pass."""
+    if not text or not overrides:
+        return text
+    compiled = _compile_overrides(overrides)
+    if compiled is None:
+        return text
+    return compiled.apply(text)
+
+
+def _stat_signature(path: Path) -> _FileSignature:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+class PronunciationStore:
+    """Live-reloading store for ``global.json`` and ``{book_id}.json`` overrides."""
+
+    def __init__(self, pronunciations_dir: Path | None = None) -> None:
+        if pronunciations_dir is not None:
+            self.pronunciations_dir = Path(pronunciations_dir)
+        else:
+            from midnight_radio.config import AppConfig
+
+            self.pronunciations_dir = AppConfig.from_env().pronunciations_dir
+        self._lock = threading.Lock()
+        self._file_cache: dict[Path, tuple[_FileSignature, dict[str, str]]] = {}
+        self._compiled_cache: dict[
+            str | None, tuple[tuple[_FileSignature, _FileSignature], _CompiledOverrides | None]
+        ] = {}
+
+    @property
+    def global_path(self) -> Path:
+        """Path to the optional global pronunciation override dictionary."""
+        return self.pronunciations_dir / "global.json"
+
+    def _book_path(self, book_id: str | None) -> Path | None:
+        if book_id is None:
+            return None
+        cleaned = book_id.strip()
+        if not cleaned or cleaned == "global":
+            return None
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned or Path(cleaned).name != cleaned:
+            return None
+        return self.pronunciations_dir / f"{cleaned}.json"
+
+    def _load_file_locked(self, path: Path) -> tuple[_FileSignature, dict[str, str]]:
+        sig = _stat_signature(path)
+        cached = self._file_cache.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached
+
+        if sig is None:
+            entry: tuple[_FileSignature, dict[str, str]] = (None, {})
+            self._file_cache[path] = entry
+            return entry
+
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load pronunciation overrides from %s: %s", path, exc)
+            entry = (sig, {})
+            self._file_cache[path] = entry
+            return entry
+
+        if not isinstance(data, dict):
+            logger.warning(
+                "Ignoring pronunciation overrides in %s: expected JSON object, got %s",
+                path,
+                type(data).__name__,
+            )
+            entry = (sig, {})
+            self._file_cache[path] = entry
+            return entry
+
+        cleaned = _clean_overrides(data)
+        entry = (sig, cleaned)
+        self._file_cache[path] = entry
+        return entry
+
+    def get_overrides(self, book_id: str | None = None) -> dict[str, str]:
+        """Return merged global and book-specific overrides (book takes precedence)."""
+        with self._lock:
+            _g_sig, global_entries = self._load_file_locked(self.global_path)
+            book_path = self._book_path(book_id)
+            if book_path is not None:
+                _b_sig, book_entries = self._load_file_locked(book_path)
+                return {**global_entries, **book_entries}
+            return dict(global_entries)
+
+    def apply(self, tts_text: str, *, book_id: str | None = None) -> str:
+        """Apply mtime-cached pronunciation overrides to ``tts_text``."""
+        if not tts_text:
+            return tts_text
+
+        with self._lock:
+            g_sig, global_entries = self._load_file_locked(self.global_path)
+            book_path = self._book_path(book_id)
+            if book_path is not None:
+                b_sig, book_entries = self._load_file_locked(book_path)
+                cache_key: str | None = book_path.name
+            else:
+                b_sig, book_entries = None, {}
+                cache_key = None
+
+            combined_sig = (g_sig, b_sig)
+            cached = self._compiled_cache.get(cache_key)
+            if cached is not None and cached[0] == combined_sig:
+                compiled = cached[1]
+            else:
+                merged = {**global_entries, **book_entries}
+                compiled = _compile_overrides(merged)
+                self._compiled_cache[cache_key] = (combined_sig, compiled)
+
+        if compiled is None:
+            return tts_text
+        return compiled.apply(tts_text)

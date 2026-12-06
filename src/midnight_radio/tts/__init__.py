@@ -13,10 +13,14 @@ from midnight_radio.tts.base import (
     VoiceAccent,
     VoiceGender,
     VoiceInfo,
+    VoiceValidatingEngine,
     pcm_to_wav_bytes,
     validate_speed,
 )
 from midnight_radio.tts.kokoro import (
+    CURATED_BASE_ENGLISH_VOICES,
+    CURATED_BASE_VOICES_BY_ID,
+    CURATED_BLEND_VOICES,
     CURATED_ENGLISH_VOICES,
     CURATED_VOICES_BY_ID,
     KOKORO_MAX_PHONEMES,
@@ -30,7 +34,9 @@ from midnight_radio.tts.kokoro import (
     KokoroEngine,
     configure_espeak_wrapper,
     is_british_voice,
+    parse_voice_spec,
     split_phoneme_segments,
+    validate_voice_spec,
 )
 from midnight_radio.tts.service import (
     AudioCacheKey,
@@ -44,6 +50,9 @@ from midnight_radio.tts.service import (
 __all__ = [
     "AudioCacheKey",
     "AudioLRUCache",
+    "CURATED_BASE_ENGLISH_VOICES",
+    "CURATED_BASE_VOICES_BY_ID",
+    "CURATED_BLEND_VOICES",
     "CURATED_ENGLISH_VOICES",
     "CURATED_VOICES_BY_ID",
     "CachedAudio",
@@ -70,10 +79,13 @@ __all__ = [
     "VoiceAccent",
     "VoiceGender",
     "VoiceInfo",
+    "VoiceValidatingEngine",
     "configure_espeak_wrapper",
     "is_british_voice",
     "make_audio_cache_key",
+    "parse_voice_spec",
     "pcm_to_wav_bytes",
     "split_phoneme_segments",
     "validate_speed",
+    "validate_voice_spec",
 ]

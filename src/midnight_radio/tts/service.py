@@ -21,6 +21,7 @@ from midnight_radio.tts.base import (
     SynthesisCancelledError,
     TTSEngine,
     VoiceInfo,
+    VoiceValidatingEngine,
     validate_speed,
 )
 
@@ -191,9 +192,12 @@ class TTSService:
         cleaned_voice = voice.strip()
         if not cleaned_voice:
             raise InvalidVoiceError("Voice ID must not be empty")
-        voices = self.engine.list_voices()
-        if voices and cleaned_voice not in {item.id for item in voices}:
-            raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
+        if isinstance(self.engine, VoiceValidatingEngine):
+            self.engine.validate_voice(cleaned_voice)
+        else:
+            voices = self.engine.list_voices()
+            if voices and cleaned_voice not in {item.id for item in voices}:
+                raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
 
         key = make_audio_cache_key(text, cleaned_voice, validated_speed)
         cached = self.cache.get(key)

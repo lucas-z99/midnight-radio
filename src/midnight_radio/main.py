@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from midnight_radio.chunker import chunk_chapter
+from midnight_radio.chunker import PronunciationStore, chunk_chapter, is_playable
 from midnight_radio.config import MAX_SPEED, MIN_SPEED, AppConfig
 from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
@@ -133,6 +133,7 @@ def create_app(
     parser: BookParser | None = None,
     engine: TTSEngine | None = None,
     tts_service: TTSService | None = None,
+    pronunciation_store: PronunciationStore | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     """Construct and wire the FastAPI application without eager disk writes on import."""
@@ -146,6 +147,9 @@ def create_app(
             resolved_engine,
             cache_size=resolved_config.audio_cache_size,
         )
+    resolved_pronunciations = pronunciation_store or PronunciationStore(
+        resolved_config.pronunciations_dir
+    )
     resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
 
     @asynccontextmanager
@@ -162,6 +166,7 @@ def create_app(
     app.state.store = store
     app.state.parser = resolved_parser
     app.state.tts_service = resolved_tts_service
+    app.state.pronunciation_store = resolved_pronunciations
     app.state.static_dir = resolved_static_dir
 
     app.mount(
@@ -397,9 +402,13 @@ def create_app(
         if not chunk.playable or not chunk.tts_text:
             raise HTTPException(status_code=400, detail="Non-playable chunk cannot be synthesized")
 
+        speech_text = resolved_pronunciations.apply(chunk.tts_text, book_id=book_id)
+        if not is_playable(speech_text):
+            speech_text = chunk.tts_text
+
         try:
             wav_bytes, sample_rate = await resolved_tts_service.synthesize(
-                chunk.tts_text,
+                speech_text,
                 resolved_voice,
                 resolved_speed,
                 is_cancelled=request.is_disconnected,

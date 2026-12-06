@@ -61,6 +61,7 @@ class AppConfig:
     books_dir_override: Path | None = None
     models_dir_override: Path | None = None
     db_path_override: Path | None = None
+    pronunciations_dir_override: Path | None = None
     target_chunk_chars: int = DEFAULT_TARGET_CHUNK_CHARS
     max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS
     audio_cache_size: int = DEFAULT_AUDIO_CACHE_SIZE
@@ -117,6 +118,15 @@ class AppConfig:
         )
 
     @property
+    def pronunciations_dir(self) -> Path:
+        """Directory holding optional global and per-book pronunciation JSON overrides."""
+        return (
+            self.pronunciations_dir_override
+            if self.pronunciations_dir_override is not None
+            else self.data_dir / "pronunciations"
+        )
+
+    @property
     def chunker_config(self) -> ChunkerConfig:
         """Runtime chunker sizing derived from application configuration."""
         return ChunkerConfig(
@@ -139,6 +149,9 @@ class AppConfig:
             books_dir_override=_parse_optional_path(source, "MIDNIGHT_BOOKS_DIR"),
             models_dir_override=_parse_optional_path(source, "MIDNIGHT_MODEL_DIR"),
             db_path_override=_parse_optional_path(source, "MIDNIGHT_DB_PATH"),
+            pronunciations_dir_override=_parse_optional_path(
+                source, "MIDNIGHT_PRONUNCIATIONS_DIR"
+            ),
             target_chunk_chars=_parse_int(
                 source, ENV_TARGET_CHUNK_CHARS, DEFAULT_TARGET_CHUNK_CHARS
             ),

@@ -22,6 +22,11 @@ from midnight_radio.chunker.packer import (
     summarize_book_outliers,
     summarize_chapter_outliers,
 )
+from midnight_radio.chunker.pronunciations import (
+    MISAKI_INLINE_LINK_RE,
+    PronunciationStore,
+    apply_pronunciation_overrides,
+)
 
 __all__ = [
     "BookOutlierSummary",
@@ -33,7 +38,10 @@ __all__ = [
     "ENV_MAX_CHUNK_CHARS",
     "ENV_TARGET_CHUNK_CHARS",
     "HardSplitSentenceOutlier",
+    "MISAKI_INLINE_LINK_RE",
+    "PronunciationStore",
     "TextSpan",
+    "apply_pronunciation_overrides",
     "chunk_chapter",
     "chunk_chapter_with_outliers",
     "format_outlier_summary",

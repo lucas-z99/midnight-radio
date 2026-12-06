@@ -426,3 +426,115 @@ def test_parser_error_cases(tmp_path: Path) -> None:
 
     with pytest.raises(BookParseError):
         parser.parse(empty_epub)
+
+
+def test_reflow_mid_sentence_paragraph_breaks_and_boundaries(tmp_path: Path) -> None:
+    epub_path = tmp_path / "reflow.epub"
+    book = epub.EpubBook()
+    book.set_identifier("id-reflow")
+    book.set_title("Reflow Book")
+    book.set_language("en")
+
+    ch1 = epub.EpubHtml(title="Reflow", file_name="ch1.xhtml", lang="en")
+    ch1.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h1>Chapter One</h1>"
+        "<p>First fragment without ending</p>"
+        "<p>continues across a bogus split,</p>"
+        "<p>and finishes here.</p>"
+        '<p>Quoted end.“</p>'
+        "<p>Actually keep sentence end.” </p>"
+        "<p>New sentence after closing quote.</p>"
+        "<p>Question?</p>"
+        "<p>Exclamation!)</p>"
+        "<p>Colon:</p>"
+        "<p>Semicolon;</p>"
+        "<p>Ellipsis…</p>"
+        "<p>After ellipsis.</p>"
+        "<p>Ended with em-dash—</p>"
+        "<p>merged cleanly.</p>"
+        "<p>* * *</p>"
+        "<p>After divider without ending</p>"
+        "<p>❦</p>"
+        "<p>After ornament.</p>"
+        "<blockquote><p>Quoted fragment</p><p>never merges.</p></blockquote>"
+        "<ul><li>List fragment</li><li>also separate</li></ul>"
+        "</body></html>"
+    )
+    book.add_item(ch1)
+    book.add_item(epub.EpubNcx())
+    book.spine = [ch1]
+    epub.write_epub(str(epub_path), book, options={"raise_exceptions": True})
+
+    parsed = EpubParser().parse(epub_path)
+    paragraphs = parsed.chapters[0].paragraphs
+    assert [p.index for p in paragraphs] == list(range(len(paragraphs)))
+    assert [(p.kind, p.text) for p in paragraphs] == [
+        ("h1", "Chapter One"),
+        (
+            "p",
+            "First fragment without ending continues across a bogus split, and finishes here.",
+        ),
+        ("p", "Quoted end.“ Actually keep sentence end.”"),
+        ("p", "New sentence after closing quote."),
+        ("p", "Question?"),
+        ("p", "Exclamation!)"),
+        ("p", "Colon:"),
+        ("p", "Semicolon;"),
+        ("p", "Ellipsis…"),
+        ("p", "After ellipsis."),
+        ("p", "Ended with em-dash— merged cleanly."),
+        ("p", "* * *"),
+        ("p", "After divider without ending"),
+        ("p", "❦"),
+        ("p", "After ornament."),
+        ("blockquote", "Quoted fragment"),
+        ("blockquote", "never merges."),
+        ("li", "List fragment"),
+        ("li", "also separate"),
+    ]
+
+
+def test_strip_bare_inline_footnote_links_without_touching_prose(tmp_path: Path) -> None:
+    epub_path = tmp_path / "footnotes.epub"
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Footnote Links</dc:title>
+    <dc:identifier id="uid">id-fn-links</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+  </spine>
+</package>"""
+    ch1 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        '<h2><a href="#sec1">1</a> Prologue</h2>'
+        '<p>Mid-clause;<a href="notes.xhtml#n1">1</a> continues; and '
+        '<span><a href="#n2">[2]</a></span> also <a href="#n3">*</a>, '
+        '<a href="#n4">†</a>, <a href="#n5">‡</a>, <a href="#n6">§</a>, '
+        'and <a href="#n10">10</a>.</p>'
+        '<p>Split here<a href="#fn9">9</a></p>'
+        "<p>continues cleanly.</p>"
+        '<p>Keep prose <a href="#y1984">1984</a> and '
+        '<a href="#note">See note 1</a> and '
+        '<a href="https://example.com/1">1</a> and '
+        '<a>42</a> intact.</p>'
+        '<ul><li><a href="ch2.xhtml">1</a></li></ul>'
+        "</body></html>"
+    )
+    _write_raw_epub(epub_path, opf_xml=opf, files={"ch1.xhtml": ch1})
+
+    parsed = EpubParser().parse(epub_path)
+    assert [(p.kind, p.text) for p in parsed.chapters[0].paragraphs] == [
+        ("h2", "1 Prologue"),
+        ("p", "Mid-clause; continues; and also , , , , and ."),
+        ("p", "Split here continues cleanly."),
+        ("p", "Keep prose 1984 and See note 1 and 1 and 42 intact."),
+        ("li", "1"),
+    ]
