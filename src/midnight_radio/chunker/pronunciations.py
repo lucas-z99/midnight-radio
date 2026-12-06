@@ -128,35 +128,53 @@ def _stat_signature(path: Path) -> _FileSignature:
 
 
 class PronunciationStore:
-    """Live-reloading store for ``global.json`` and ``{book_id}.json`` overrides."""
+    """Live-reloading store for ``vault/phonemes.json`` and ``vault/books/<stem>.json``."""
 
-    def __init__(self, pronunciations_dir: Path | None = None) -> None:
-        if pronunciations_dir is not None:
-            self.pronunciations_dir = Path(pronunciations_dir)
-        else:
+    def __init__(
+        self,
+        global_path: Path | None = None,
+        books_dir: Path | None = None,
+    ) -> None:
+        if global_path is None or books_dir is None:
             from midnight_radio.config import AppConfig
 
-            self.pronunciations_dir = AppConfig.from_env().pronunciations_dir
+            cfg = AppConfig.from_env()
+            self.global_path = (
+                Path(global_path) if global_path is not None else cfg.global_phonemes_path
+            )
+            self.books_dir = Path(books_dir) if books_dir is not None else cfg.books_dir
+        else:
+            self.global_path = Path(global_path)
+            self.books_dir = Path(books_dir)
         self._lock = threading.Lock()
         self._file_cache: dict[Path, tuple[_FileSignature, dict[str, str]]] = {}
         self._compiled_cache: dict[
             str | None, tuple[tuple[_FileSignature, _FileSignature], _CompiledOverrides | None]
         ] = {}
 
-    @property
-    def global_path(self) -> Path:
-        """Path to the optional global pronunciation override dictionary."""
-        return self.pronunciations_dir / "global.json"
-
-    def _book_path(self, book_id: str | None) -> Path | None:
-        if book_id is None:
+    def _book_path(self, vault_stem: str | None) -> Path | None:
+        if vault_stem is None:
             return None
-        cleaned = book_id.strip()
-        if not cleaned or cleaned == "global":
+        cleaned = vault_stem.strip()
+        if (
+            not cleaned
+            or cleaned in {".", ".."}
+            or "/" in cleaned
+            or "\\" in cleaned
+            or "\x00" in cleaned
+            or cleaned.endswith(".")
+            or Path(cleaned).name != cleaned
+        ):
             return None
-        if "/" in cleaned or "\\" in cleaned or ".." in cleaned or Path(cleaned).name != cleaned:
+        try:
+            books_root = self.books_dir.resolve()
+            candidate = (books_root / f"{cleaned}.json").resolve()
+            candidate.relative_to(books_root)
+        except (ValueError, OSError):
             return None
-        return self.pronunciations_dir / f"{cleaned}.json"
+        if candidate.parent != books_root:
+            return None
+        return candidate
 
     def _load_file_locked(self, path: Path) -> tuple[_FileSignature, dict[str, str]]:
         sig = _stat_signature(path)
@@ -193,11 +211,11 @@ class PronunciationStore:
         self._file_cache[path] = entry
         return entry
 
-    def get_overrides(self, book_id: str | None = None) -> dict[str, str]:
+    def get_overrides(self, vault_stem: str | None = None) -> dict[str, str]:
         """Return merged global and book-specific overrides (book takes precedence)."""
         with self._lock:
             _g_sig, global_entries = self._load_file_locked(self.global_path)
-            book_path = self._book_path(book_id)
+            book_path = self._book_path(vault_stem)
             if book_path is not None:
                 _b_sig, book_entries = self._load_file_locked(book_path)
                 return {**global_entries, **book_entries}
@@ -205,15 +223,17 @@ class PronunciationStore:
 
     def save_book_overrides(
         self,
-        book_id: str,
+        vault_stem: str,
         overrides: Mapping[str, object],
         *,
         book_title: str | None = None,
     ) -> dict[str, str]:
-        """Validate, atomically write, and cache-refresh ``{book_id}.json`` overrides."""
-        book_path = self._book_path(book_id)
+        """Validate, atomically write, and cache-refresh ``<vault_stem>.json`` overrides."""
+        book_path = self._book_path(vault_stem)
         if book_path is None:
-            raise ValueError(f"Invalid book_id for pronunciation overrides: {book_id!r}")
+            raise ValueError(
+                f"Invalid vault_stem for pronunciation overrides: {vault_stem!r}"
+            )
         if not isinstance(overrides, Mapping):
             raise ValueError("Pronunciation overrides must be a JSON object")
 
@@ -239,10 +259,8 @@ class PronunciationStore:
         payload = json.dumps(disk_payload, indent=2, ensure_ascii=False) + "\n"
 
         with self._lock:
-            self.pronunciations_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = (
-                self.pronunciations_dir / f".{book_path.name}.{uuid.uuid4().hex}.tmp"
-            )
+            self.books_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.books_dir / f".{book_path.name}.{uuid.uuid4().hex}.tmp"
             try:
                 tmp_path.write_text(payload, encoding="utf-8")
                 os.replace(tmp_path, book_path)
@@ -255,14 +273,14 @@ class PronunciationStore:
 
         return dict(cleaned)
 
-    def apply(self, tts_text: str, *, book_id: str | None = None) -> str:
+    def apply(self, tts_text: str, *, vault_stem: str | None = None) -> str:
         """Apply mtime-cached pronunciation overrides to ``tts_text``."""
         if not tts_text:
             return tts_text
 
         with self._lock:
             g_sig, global_entries = self._load_file_locked(self.global_path)
-            book_path = self._book_path(book_id)
+            book_path = self._book_path(vault_stem)
             if book_path is not None:
                 b_sig, book_entries = self._load_file_locked(book_path)
                 cache_key: str | None = book_path.name

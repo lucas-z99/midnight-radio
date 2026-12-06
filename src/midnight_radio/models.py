@@ -78,6 +78,7 @@ class BookRecord:
     epub_path: str
     chapter_count: int
     created_at: str
+    vault_stem: str = ""
 
 
 @dataclass(frozen=True)

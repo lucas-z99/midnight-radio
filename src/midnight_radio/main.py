@@ -37,7 +37,8 @@ from midnight_radio.config import (
     MIN_SPEED,
     AppConfig,
     UserSettingsStore,
-    seed_config_files,
+    sanitize_vault_stem,
+    seed_vault_files,
 )
 from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
@@ -54,6 +55,14 @@ from midnight_radio.tts import (
     is_british_voice,
     validate_speed,
     validate_voice_spec,
+)
+from midnight_radio.vault_sync import (
+    GitCommandRunner,
+    VaultSyncError,
+    is_vault_git_enabled,
+    run_git_command,
+    scan_vault_books,
+    sync_vault_repo,
 )
 
 _PLACEHOLDER_HTML = """<!DOCTYPE html>
@@ -113,6 +122,7 @@ def _book_to_dict(book: BookRecord) -> dict[str, Any]:
         "title": book.title,
         "author": book.author,
         "file_hash": book.file_hash,
+        "vault_stem": book.vault_stem,
         "chapter_count": book.chapter_count,
         "created_at": book.created_at,
     }
@@ -169,6 +179,7 @@ def create_app(
     pronunciation_store: PronunciationStore | None = None,
     user_settings_store: UserSettingsStore | None = None,
     folder_opener: Callable[[Path], None] | None = None,
+    git_runner: GitCommandRunner | None = None,
     lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
@@ -184,12 +195,16 @@ def create_app(
             cache_size=resolved_config.audio_cache_size,
         )
     resolved_pronunciations = pronunciation_store or PronunciationStore(
-        resolved_config.pronunciations_dir
+        global_path=resolved_config.global_phonemes_path,
+        books_dir=resolved_config.books_dir,
     )
     resolved_user_settings = user_settings_store or UserSettingsStore(
         resolved_config.settings_path
     )
     resolved_folder_opener = folder_opener or _open_folder_in_os
+    resolved_git_runner: GitCommandRunner = git_runner or run_git_command
+    vault_sync_lock = asyncio.Lock()
+    vault_scan_lock = asyncio.Lock()
     resolved_lexicon_factory: Callable[[bool], LexiconLookup] = (
         lexicon_lookup_factory
         if lexicon_lookup_factory is not None
@@ -225,7 +240,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         resolved_config.ensure_dirs()
-        _get_store(application)
+        library = _get_store(application)
+        if resolved_config.books_dir.is_dir():
+            await asyncio.to_thread(
+                scan_vault_books,
+                resolved_config.books_dir,
+                store=library,
+                parser=resolved_parser,
+            )
         try:
             yield
         finally:
@@ -239,6 +261,7 @@ def create_app(
     app.state.pronunciation_store = resolved_pronunciations
     app.state.user_settings_store = resolved_user_settings
     app.state.folder_opener = resolved_folder_opener
+    app.state.git_runner = resolved_git_runner
     app.state.lexicon_lookup_factory = resolved_lexicon_factory
     app.state.static_dir = resolved_static_dir
 
@@ -257,7 +280,10 @@ def create_app(
 
     @app.get("/api/health")
     async def get_health() -> dict[str, Any]:
-        return resolved_tts_service.health_info()
+        return {
+            **resolved_tts_service.health_info(),
+            "vault_git_enabled": is_vault_git_enabled(resolved_config.vault_dir),
+        }
 
     @app.post("/api/models/download")
     async def post_models_download() -> JSONResponse:
@@ -265,17 +291,47 @@ def create_app(
         status_code = 200 if result["status"] == "ready" else 202
         return JSONResponse(content=result, status_code=status_code)
 
-    @app.post("/api/system/open-config")
-    async def post_open_config() -> dict[str, str]:
+    @app.post("/api/system/open-vault")
+    async def post_open_vault() -> dict[str, str]:
         try:
-            resolved_path = seed_config_files(resolved_config)
+            resolved_path = seed_vault_files(resolved_config)
             await asyncio.to_thread(resolved_folder_opener, resolved_path)
         except Exception as exc:
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to open config folder: {exc}",
+                detail=f"Failed to open vault folder: {exc}",
             ) from exc
         return {"path": str(resolved_path)}
+
+    @app.post("/api/system/scan-vault")
+    async def post_scan_vault() -> dict[str, int]:
+        library = _get_store(app)
+        async with vault_scan_lock:
+            result = await asyncio.to_thread(
+                scan_vault_books,
+                resolved_config.books_dir,
+                store=library,
+                parser=resolved_parser,
+            )
+        return result.to_dict()
+
+    @app.post("/api/system/sync-vault")
+    async def post_sync_vault() -> dict[str, str]:
+        if vault_sync_lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail="Vault sync is already in progress",
+            )
+        async with vault_sync_lock:
+            try:
+                result = await asyncio.to_thread(
+                    sync_vault_repo,
+                    resolved_config.vault_dir,
+                    git_runner=resolved_git_runner,
+                )
+            except VaultSyncError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return result.to_dict()
 
     @app.get("/api/voices")
     async def get_voices() -> list[dict[str, str]]:
@@ -344,11 +400,27 @@ def create_app(
                 content={"book": _book_to_dict(existing), "already_exists": True},
             )
 
+        raw_filename_stem = Path(file.filename).stem if file.filename else ""
+        cleaned_filename_stem = (
+            sanitize_vault_stem(raw_filename_stem, fallback="")
+            if raw_filename_stem.strip()
+            else ""
+        )
+        desired_stem = cleaned_filename_stem or parsed.title
+        vault_stem = library.resolve_unique_vault_stem(
+            desired_stem,
+            existing_epub_dir=resolved_config.books_dir,
+        )
         book_id = uuid.uuid4().hex
-        dest_path = resolved_config.books_dir / f"{book_id}.epub"
+        dest_path = resolved_config.books_dir / f"{vault_stem}.epub"
         try:
             os.replace(tmp_path, dest_path)
-            save_result = library.save_book(parsed, epub_path=dest_path, book_id=book_id)
+            save_result = library.save_book(
+                parsed,
+                epub_path=dest_path,
+                book_id=book_id,
+                vault_stem=vault_stem,
+            )
         except Exception:
             tmp_path.unlink(missing_ok=True)
             dest_path.unlink(missing_ok=True)
@@ -372,6 +444,9 @@ def create_app(
         deleted = library.delete_book(book_id, delete_file=True)
         if deleted is None:
             raise HTTPException(status_code=404, detail="Book not found")
+        if deleted.vault_stem:
+            clean_stem = sanitize_vault_stem(deleted.vault_stem)
+            (resolved_config.books_dir / f"{clean_stem}.epub").unlink(missing_ok=True)
         return Response(status_code=204)
 
     @app.get("/api/books/{book_id}")
@@ -488,12 +563,13 @@ def create_app(
                 book_title=book.title,
                 book_author=book.author,
                 book_id=book.id,
+                vault_stem=book.vault_stem,
                 oov_limit=oov_limit,
                 cap_limit=cap_limit,
                 british=british,
                 lexicon_lookup=lookup,
             )
-            return build_pronunciation_prompt(report, book_id=book.id)
+            return build_pronunciation_prompt(report, vault_stem=book.vault_stem)
 
         prompt_text = await asyncio.to_thread(_generate_prompt)
         filename = f"{sanitize_filename_stem(book.title)}_pronunciation_prompt.txt"
@@ -529,7 +605,7 @@ def create_app(
 
         try:
             saved = resolved_pronunciations.save_book_overrides(
-                book_id,
+                book.vault_stem,
                 payload,
                 book_title=book.title,
             )
@@ -538,6 +614,7 @@ def create_app(
 
         return {
             "book_id": book_id,
+            "vault_stem": book.vault_stem,
             "count": len(saved),
             "overrides": saved,
         }
@@ -572,7 +649,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         library = _get_store(app)
-        if library.get_book(book_id) is None:
+        book = library.get_book(book_id)
+        if book is None:
             raise HTTPException(status_code=404, detail="Book not found")
         chapter = library.get_chapter(book_id, chapter_index)
         if chapter is None:
@@ -586,7 +664,10 @@ def create_app(
         if not chunk.playable or not chunk.tts_text:
             raise HTTPException(status_code=400, detail="Non-playable chunk cannot be synthesized")
 
-        speech_text = resolved_pronunciations.apply(chunk.tts_text, book_id=book_id)
+        speech_text = resolved_pronunciations.apply(
+            chunk.tts_text,
+            vault_stem=book.vault_stem,
+        )
         if not is_playable(speech_text):
             speech_text = chunk.tts_text
 

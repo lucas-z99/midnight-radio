@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from ebooklib import epub
@@ -31,6 +35,7 @@ from midnight_radio.tts import (
     VoiceInfo,
     pcm_to_wav_bytes,
 )
+from midnight_radio.vault_sync import GitCommandRunner
 
 
 def _build_sample_epub_bytes(*, title: str = "Midnight API Book") -> bytes:
@@ -114,8 +119,9 @@ def _make_test_app(
     static_dir: Path | None = None,
     lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
     folder_opener: Callable[[Path], None] | None = None,
+    git_runner: GitCommandRunner | None = None,
 ) -> tuple[TestClient, FakeTTSEngine, AppConfig]:
-    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     engine = FakeTTSEngine(ready=ready)
     resolved_static = static_dir or (tmp_path / "empty_web")
     app = create_app(
@@ -123,6 +129,7 @@ def _make_test_app(
         engine=engine,
         lexicon_lookup_factory=lexicon_lookup_factory,
         folder_opener=folder_opener,
+        git_runner=git_runner,
         static_dir=resolved_static,
     )
     return TestClient(app), engine, cfg
@@ -157,7 +164,7 @@ def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
 
 
 def test_default_web_ui_assets_served(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     app = create_app(cfg, engine=FakeTTSEngine(ready=True))
     with TestClient(app) as client:
         root_resp = client.get("/")
@@ -173,10 +180,16 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
             'id="font-size-inc-btn"',
             'id="download-prompt-btn"',
             'id="import-pronunciations-btn"',
-            'id="open-config-btn"',
+            'id="open-vault-btn"',
+            'id="scan-vault-btn"',
+            'id="sync-vault-btn"',
             'aria-pressed="false"',
         ):
             assert element_id in root_resp.text
+
+        sync_btn_start = root_resp.text.index('id="sync-vault-btn"')
+        sync_btn_end = root_resp.text.index(">", sync_btn_start)
+        assert "hidden" in root_resp.text[sync_btn_start:sync_btn_end]
 
         css_resp = client.get("/static/styles.css")
         assert css_resp.status_code == 200
@@ -202,7 +215,11 @@ def test_health_voices_and_model_download_lifecycle(tmp_path: Path) -> None:
 
         health_resp = client.get("/api/health")
         assert health_resp.status_code == 200
-        assert health_resp.json() == {"status": "missing_model", "error": None}
+        assert health_resp.json() == {
+            "status": "missing_model",
+            "error": None,
+            "vault_git_enabled": False,
+        }
 
         # Trigger background download while gate keeps it in loading state
         dl_resp = client.post("/api/models/download")
@@ -223,7 +240,11 @@ def test_health_voices_and_model_download_lifecycle(tmp_path: Path) -> None:
         for _ in range(50):
             if client.get("/api/health").json()["status"] == "ready":
                 break
-        assert client.get("/api/health").json() == {"status": "ready", "error": None}
+        assert client.get("/api/health").json() == {
+            "status": "ready",
+            "error": None,
+            "vault_git_enabled": False,
+        }
         assert engine.download_calls == 1
 
         already_ready = client.post("/api/models/download")
@@ -269,8 +290,9 @@ def test_books_crud_chunking_progress_and_delete(tmp_path: Path) -> None:
         book = created_body["book"]
         book_id = book["id"]
         assert book["title"] == "Midnight API Book"
+        assert book["vault_stem"] == "sample"
         assert book["chapter_count"] == 2
-        assert (cfg.books_dir / f"{book_id}.epub").is_file()
+        assert (cfg.books_dir / "sample.epub").is_file()
 
         # Re-upload identical EPUB -> idempotent 200 OK with no extra files
         dup = client.post(
@@ -371,7 +393,7 @@ def test_books_crud_chunking_progress_and_delete(tmp_path: Path) -> None:
         # Delete book cascades and unlinks stored EPUB
         del_resp = client.delete(f"/api/books/{book_id}")
         assert del_resp.status_code == 204
-        assert not (cfg.books_dir / f"{book_id}.epub").exists()
+        assert not (cfg.books_dir / "sample.epub").exists()
         assert client.get(f"/api/books/{book_id}").status_code == 404
         assert client.delete(f"/api/books/{book_id}").status_code == 404
 
@@ -482,7 +504,7 @@ def test_audio_endpoint_caching_validation_disconnect_and_zero_disk_wavs(
 def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
     tmp_path: Path,
 ) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     engine = FakeTTSEngine(ready=True)
     app = create_app(cfg, engine=engine, static_dir=tmp_path / "empty_web")
 
@@ -516,9 +538,9 @@ def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
         assert resp1.status_code == 200
         assert engine.calls[-1][0] == "Fyodor visited Mitya in Moscow."
 
-        # Add global.json -> immediately takes effect without restarting app
-        cfg.pronunciations_dir.mkdir(parents=True, exist_ok=True)
-        (cfg.pronunciations_dir / "global.json").write_text(
+        # Add vault/phonemes.json -> immediately takes effect without restarting app
+        cfg.global_phonemes_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.global_phonemes_path.write_text(
             json.dumps({"Fyodor": "Fyoh-dor", "Mitya": "Meet-ya"}),
             encoding="utf-8",
         )
@@ -526,8 +548,8 @@ def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
         assert resp2.status_code == 200
         assert engine.calls[-1][0] == "Fyoh-dor visited Meet-ya in Moscow."
 
-        # Add book-specific override -> overrides global + supports Misaki inline syntax
-        book_json = cfg.pronunciations_dir / f"{book_id}.json"
+        # Add sidecar book override -> overrides global + supports Misaki inline syntax
+        book_json = cfg.books_dir / "pron.json"
         book_json.write_text(
             json.dumps({"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)"}),
             encoding="utf-8",
@@ -555,7 +577,7 @@ def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
 
 
 def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
     (cfg.models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
     (cfg.models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
@@ -707,7 +729,7 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
         body = prompt_resp.text
         assert "Book: Crime & Punishment: Vol. 1" in body
         assert "Author: Fyodor Dostoevsky" in body
-        assert f"Target override file: config/pronunciations/{book_id}.json" in body
+        assert "Target override file: vault/books/crime.json" in body
         assert MISAKI_ENGLISH_PHONEME_SYMBOLS in body
         assert "Raskolnikov" in body
         assert "Kopeck" in body
@@ -791,9 +813,10 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
             },
         )
         assert put_resp.status_code == 200
+        assert put_resp.json()["vault_stem"] == "crime"
         assert put_resp.json()["count"] == 2
         assert "_note" not in put_resp.json()["overrides"]
-        saved_file = cfg.pronunciations_dir / f"{book_id}.json"
+        saved_file = cfg.books_dir / "crime.json"
         assert saved_file.is_file()
         disk_payload = json.loads(saved_file.read_text(encoding="utf-8"))
         assert list(disk_payload.keys())[0] == "_book"
@@ -809,7 +832,7 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
 
 
 def test_user_settings_chunking_precedence_and_custom_voices_api(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
     (cfg.models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
     (cfg.models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
@@ -927,7 +950,7 @@ def test_user_settings_chunking_precedence_and_custom_voices_api(tmp_path: Path)
     assert list(tmp_path.rglob("*.wav")) == []
 
 
-def test_open_config_endpoint_seeds_without_clobbering_and_invokes_opener(
+def test_open_vault_endpoint_seeds_without_clobbering_and_invokes_opener(
     tmp_path: Path,
 ) -> None:
     opened_paths: list[Path] = []
@@ -937,23 +960,22 @@ def test_open_config_endpoint_seeds_without_clobbering_and_invokes_opener(
     )
 
     with client:
-        assert not cfg.config_dir.exists()
+        assert not cfg.vault_dir.exists()
 
-        first_resp = client.post("/api/system/open-config")
+        first_resp = client.post("/api/system/open-vault")
         assert first_resp.status_code == 200
-        expected_path = cfg.config_dir.resolve()
+        expected_path = cfg.vault_dir.resolve()
         assert first_resp.json() == {"path": str(expected_path)}
         assert opened_paths == [expected_path]
 
-        assert cfg.config_dir.is_dir()
-        assert cfg.pronunciations_dir.is_dir()
+        assert cfg.vault_dir.is_dir()
+        assert cfg.books_dir.is_dir()
         assert json.loads(cfg.settings_path.read_text(encoding="utf-8")) == {
             "target_chars": 350,
             "max_chars": 450,
             "custom_voices": {},
         }
-        global_pron_path = cfg.pronunciations_dir / "global.json"
-        assert json.loads(global_pron_path.read_text(encoding="utf-8")) == {}
+        assert json.loads(cfg.global_phonemes_path.read_text(encoding="utf-8")) == {}
 
         # Existing edited files must never be overwritten on subsequent calls
         custom_settings = {
@@ -963,13 +985,13 @@ def test_open_config_endpoint_seeds_without_clobbering_and_invokes_opener(
         }
         custom_global = {"Fyodor": "Fyo-dor"}
         cfg.settings_path.write_text(json.dumps(custom_settings), encoding="utf-8")
-        global_pron_path.write_text(json.dumps(custom_global), encoding="utf-8")
+        cfg.global_phonemes_path.write_text(json.dumps(custom_global), encoding="utf-8")
 
-        second_resp = client.post("/api/system/open-config")
+        second_resp = client.post("/api/system/open-vault")
         assert second_resp.status_code == 200
         assert opened_paths == [expected_path, expected_path]
         assert json.loads(cfg.settings_path.read_text(encoding="utf-8")) == custom_settings
-        assert json.loads(global_pron_path.read_text(encoding="utf-8")) == custom_global
+        assert json.loads(cfg.global_phonemes_path.read_text(encoding="utf-8")) == custom_global
 
     # Opener failure returns clean 500 error
     def _failing_opener(_path: Path) -> None:
@@ -980,8 +1002,330 @@ def test_open_config_endpoint_seeds_without_clobbering_and_invokes_opener(
         folder_opener=_failing_opener,
     )
     with fail_client:
-        err_resp = fail_client.post("/api/system/open-config")
+        err_resp = fail_client.post("/api/system/open-vault")
         assert err_resp.status_code == 500
-        assert "Failed to open config folder" in err_resp.json()["detail"]
+        assert "Failed to open vault folder" in err_resp.json()["detail"]
 
     assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_health_vault_git_enabled_live_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/git" if cmd == "git" else None)
+    client, _engine, cfg = _make_test_app(tmp_path)
+
+    with client:
+        assert client.get("/api/health").json()["vault_git_enabled"] is False
+
+        (cfg.vault_dir / ".git").mkdir(parents=True)
+        assert client.get("/api/health").json()["vault_git_enabled"] is True
+
+        monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+        assert client.get("/api/health").json()["vault_git_enabled"] is False
+
+
+def test_sync_vault_endpoint_scenarios_and_concurrency_lock(tmp_path: Path) -> None:
+    recorded_calls: list[tuple[list[str], dict[str, str], float]] = []
+    mode = {"scenario": "dirty_push"}
+
+    def _mock_git_runner(
+        args: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_calls.append((list(args), dict(env), timeout))
+        subcmd = list(args[3:])
+        scenario = mode["scenario"]
+
+        if scenario == "dirty_push":
+            if subcmd == ["status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, stdout=" M settings.json\n", stderr="")
+            if subcmd == ["add", "-A"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if subcmd[:2] == ["commit", "-m"]:
+                return subprocess.CompletedProcess(args, 0, stdout="[main 111] Sync\n", stderr="")
+            if subcmd == ["push"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout="",
+                    stderr="To origin\n   111..222  main -> main\n",
+                )
+
+        if scenario == "clean_up_to_date":
+            if subcmd == ["status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if subcmd == ["push"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout="",
+                    stderr="Everything up-to-date\n",
+                )
+
+        if scenario == "remote_ahead":
+            if subcmd == ["status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if subcmd == ["push"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    1,
+                    stdout="",
+                    stderr="! [rejected] main -> main (non-fast-forward)\n",
+                )
+
+        if scenario == "auth_error":
+            if subcmd == ["status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if subcmd == ["push"]:
+                return subprocess.CompletedProcess(
+                    args,
+                    128,
+                    stdout="",
+                    stderr="fatal: Authentication failed for remote\n",
+                )
+
+        if scenario == "timeout":
+            if subcmd == ["status", "--porcelain"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if subcmd == ["push"]:
+                raise subprocess.TimeoutExpired(cmd=list(args), timeout=timeout)
+
+        raise AssertionError(f"Unexpected command {args} in scenario {scenario!r}")
+
+    client, _engine, cfg = _make_test_app(tmp_path, git_runner=_mock_git_runner)
+
+    with client:
+        # Missing .git -> 400 without running git
+        missing_resp = client.post("/api/system/sync-vault")
+        assert missing_resp.status_code == 400
+        assert missing_resp.json()["detail"] == "Vault folder is not a Git repository"
+        assert recorded_calls == []
+
+        (cfg.vault_dir / ".git").mkdir(parents=True)
+
+        # Dirty repo commits and pushes -> 200 pushed
+        dirty_resp = client.post("/api/system/sync-vault")
+        assert dirty_resp.status_code == 200
+        assert dirty_resp.json() == {
+            "status": "pushed",
+            "message": "Backed up vault to GitHub",
+        }
+        assert [c[0][3:5] for c in recorded_calls] == [
+            ["status", "--porcelain"],
+            ["add", "-A"],
+            ["commit", "-m"],
+            ["push"],
+        ]
+        for args, env, timeout in recorded_calls:
+            assert env["GIT_TERMINAL_PROMPT"] == "0"
+            assert timeout == 20.0
+            assert "pull" not in args
+            assert "rebase" not in args
+
+        # Clean repo -> 200 up_to_date
+        recorded_calls.clear()
+        mode["scenario"] = "clean_up_to_date"
+        clean_resp = client.post("/api/system/sync-vault")
+        assert clean_resp.status_code == 200
+        assert clean_resp.json() == {
+            "status": "up_to_date",
+            "message": "Vault already up to date",
+        }
+        assert [c[0][3:] for c in recorded_calls] == [["status", "--porcelain"], ["push"]]
+
+        # Remote ahead -> 409 without pull/rebase
+        recorded_calls.clear()
+        mode["scenario"] = "remote_ahead"
+        ahead_resp = client.post("/api/system/sync-vault")
+        assert ahead_resp.status_code == 409
+        assert ahead_resp.json()["detail"] == "Remote is ahead — pull manually in vault/"
+        flat_tokens = [token for call in recorded_calls for token in call[0]]
+        assert "pull" not in flat_tokens
+        assert "rebase" not in flat_tokens
+
+        # Auth / remote failure -> 502
+        mode["scenario"] = "auth_error"
+        auth_resp = client.post("/api/system/sync-vault")
+        assert auth_resp.status_code == 502
+        assert "Authentication failed" in auth_resp.json()["detail"]
+
+        # Timeout -> 504
+        mode["scenario"] = "timeout"
+        timeout_resp = client.post("/api/system/sync-vault")
+        assert timeout_resp.status_code == 504
+        assert "timed out" in timeout_resp.json()["detail"].lower()
+
+    # Concurrent lock rejects second request with 409 while first sync is running
+    conc_cfg = AppConfig(
+        data_dir=tmp_path / "conc_data",
+        vault_dir=tmp_path / "conc_vault",
+    )
+    (conc_cfg.vault_dir / ".git").mkdir(parents=True)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_git_runner(
+        args: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        if list(args[3:]) == ["status", "--porcelain"]:
+            started.set()
+            assert release.wait(timeout=5.0)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        if list(args[3:]) == ["push"]:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="Everything up-to-date\n")
+        raise AssertionError(f"Unexpected git command: {args}")
+
+    conc_app = create_app(
+        conc_cfg,
+        engine=FakeTTSEngine(ready=True),
+        git_runner=_blocking_git_runner,
+        static_dir=tmp_path / "empty_web",
+    )
+
+    async def _exercise_lock() -> tuple[httpx.Response, httpx.Response]:
+        transport = httpx.ASGITransport(app=conc_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+            first_task = asyncio.create_task(async_client.post("/api/system/sync-vault"))
+            assert await asyncio.to_thread(started.wait, 2.0)
+            second_resp = await async_client.post("/api/system/sync-vault")
+            release.set()
+            first_resp = await first_task
+            return first_resp, second_resp
+
+    first_resp, second_resp = asyncio.run(_exercise_lock())
+    assert second_resp.status_code == 409
+    assert second_resp.json()["detail"] == "Vault sync is already in progress"
+    assert first_resp.status_code == 200
+    assert first_resp.json() == {
+        "status": "up_to_date",
+        "message": "Vault already up to date",
+    }
+
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_upload_disambiguates_stem_preserves_sidecar_on_delete_and_reattaches(
+    tmp_path: Path,
+) -> None:
+    client, engine, cfg = _make_test_app(tmp_path)
+
+    def _make_novel_bytes(title: str, body: str) -> bytes:
+        book = epub.EpubBook()
+        book.set_identifier(f"id-{title}-{body}")
+        book.set_title(title)
+        book.set_language("en")
+        ch = epub.EpubHtml(title="One", file_name="ch0.xhtml", lang="en")
+        ch.content = (
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            f"<body><p>{body}</p></body>"
+            "</html>"
+        )
+        book.add_item(ch)
+        book.add_item(epub.EpubNcx())
+        book.spine = [ch]
+        buf = io.BytesIO()
+        epub.write_epub(buf, book, options={"raise_exceptions": True})
+        return buf.getvalue()
+
+    novel_v1 = _make_novel_bytes("Novel One", "Fyodor met Mitya.")
+    novel_v2 = _make_novel_bytes("Novel Two", "Different text.")
+
+    cfg.books_dir.mkdir(parents=True, exist_ok=True)
+    sidecar_json = cfg.books_dir / "My Novel.json"
+    sidecar_payload = {"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)"}
+    sidecar_json.write_text(json.dumps(sidecar_payload), encoding="utf-8")
+    cfg.global_phonemes_path.write_text(json.dumps({"Mitya": "Meet-ya"}), encoding="utf-8")
+
+    with client:
+        up1 = client.post(
+            "/api/books",
+            files={"file": ("My Novel.epub", novel_v1, "application/epub+zip")},
+        )
+        assert up1.status_code == 201
+        b1 = up1.json()["book"]
+        assert b1["vault_stem"] == "My Novel"
+        assert (cfg.books_dir / "My Novel.epub").is_file()
+        assert json.loads(sidecar_json.read_text(encoding="utf-8")) == sidecar_payload
+
+        # Pre-existing sidecar JSON + global phonemes apply automatically
+        assert client.get(f"/api/books/{b1['id']}/chapters/0/chunks/0/audio").status_code == 200
+        assert engine.calls[-1][0] == "[Fyodor](/fjˈoʊdɔɹ/) met Meet-ya."
+
+        # Uploading a different book with the same filename disambiguates stem
+        up2 = client.post(
+            "/api/books",
+            files={"file": ("My Novel.epub", novel_v2, "application/epub+zip")},
+        )
+        assert up2.status_code == 201
+        b2 = up2.json()["book"]
+        assert b2["vault_stem"] == "My Novel (2)"
+        assert (cfg.books_dir / "My Novel (2).epub").is_file()
+
+        # Deleting first book removes EPUB and SQLite row while preserving sidecar & phonemes
+        assert client.delete(f"/api/books/{b1['id']}").status_code == 204
+        assert not (cfg.books_dir / "My Novel.epub").exists()
+        assert sidecar_json.is_file()
+        assert json.loads(sidecar_json.read_text(encoding="utf-8")) == sidecar_payload
+        assert cfg.global_phonemes_path.is_file()
+
+        # Re-uploading re-attaches the preserved sidecar JSON automatically
+        reup = client.post(
+            "/api/books",
+            files={"file": ("My Novel.epub", novel_v1, "application/epub+zip")},
+        )
+        assert reup.status_code == 201
+        b1_re = reup.json()["book"]
+        assert b1_re["vault_stem"] == "My Novel"
+        assert client.get(f"/api/books/{b1_re['id']}/chapters/0/chunks/0/audio").status_code == 200
+        assert engine.calls[-1][0] == "[Fyodor](/fjˈoʊdɔɹ/) met Meet-ya."
+
+
+def test_startup_scan_and_scan_vault_endpoint_idempotent(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
+    cfg.books_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.books_dir / "Shelf Book.epub").write_bytes(_build_sample_epub_bytes(title="Shelf Book"))
+    (cfg.books_dir / ".ignored.epub").write_bytes(_build_sample_epub_bytes(title="Ignored"))
+    (cfg.books_dir / "broken.epub").write_bytes(b"corrupt")
+
+    app = create_app(
+        cfg,
+        engine=FakeTTSEngine(ready=True),
+        static_dir=tmp_path / "empty_web",
+    )
+
+    with TestClient(app) as client:
+        # Startup lifespan scan already imported Shelf Book
+        listed = client.get("/api/books").json()
+        assert len(listed) == 1
+        assert listed[0]["vault_stem"] == "Shelf Book"
+        assert listed[0]["title"] == "Shelf Book"
+
+        # Explicit scan is idempotent
+        scan1 = client.post("/api/system/scan-vault")
+        assert scan1.status_code == 200
+        assert scan1.json() == {"imported": 0, "total": 1}
+
+        # Dropping a new EPUB into vault/books/ is picked up on scan
+        (cfg.books_dir / "Second Shelf.epub").write_bytes(
+            _build_sample_epub_bytes(title="Second Shelf")
+        )
+        scan2 = client.post("/api/system/scan-vault")
+        assert scan2.status_code == 200
+        assert scan2.json() == {"imported": 1, "total": 2}
+
+        listed2 = client.get("/api/books").json()
+        second_book = next(item for item in listed2 if item["vault_stem"] == "Second Shelf")
+
+        # Deleting removes EPUB so subsequent scans do not re-import it
+        assert client.delete(f"/api/books/{second_book['id']}").status_code == 204
+        assert not (cfg.books_dir / "Second Shelf.epub").exists()
+        scan3 = client.post("/api/system/scan-vault")
+        assert scan3.status_code == 200
+        assert scan3.json() == {"imported": 0, "total": 1}

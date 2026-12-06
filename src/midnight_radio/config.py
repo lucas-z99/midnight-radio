@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import threading
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_DIR = Path("data")
-DEFAULT_CONFIG_DIR = Path("config")
+DEFAULT_VAULT_DIR = Path("vault")
 DEFAULT_AUDIO_CACHE_SIZE = 32
 DEFAULT_VOICE = "af_heart"
 DEFAULT_SPEED = 1.0
@@ -34,6 +36,38 @@ MIN_SPEED = 0.75
 MAX_SPEED = 2.0
 
 _FileSignature = tuple[int, int] | None
+_ILLEGAL_VAULT_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+_WHITESPACE_RE = re.compile(r"\s+")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def sanitize_vault_stem(
+    name: str,
+    *,
+    fallback: str = "book",
+    max_length: int = 120,
+) -> str:
+    """Sanitize a book title or filename into a readable, cross-OS filename stem."""
+    normalized = unicodedata.normalize("NFC", name)
+    cleaned = _ILLEGAL_VAULT_CHARS_RE.sub(" ", normalized)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(". ")
+    if max_length > 0 and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip(". ")
+    if not cleaned:
+        return fallback
+    stem_head = cleaned.split(".", 1)[0].strip().upper()
+    if stem_head in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_"
+    return cleaned
 
 
 def _parse_optional_path(env: Mapping[str, str], key: str) -> Path | None:
@@ -71,11 +105,10 @@ class AppConfig:
     """Immutable application settings with derived runtime storage paths."""
 
     data_dir: Path = DEFAULT_DATA_DIR
-    config_dir: Path = DEFAULT_CONFIG_DIR
+    vault_dir: Path = DEFAULT_VAULT_DIR
     books_dir_override: Path | None = None
     models_dir_override: Path | None = None
     db_path_override: Path | None = None
-    pronunciations_dir_override: Path | None = None
     target_chunk_chars: int = DEFAULT_TARGET_CHUNK_CHARS
     max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS
     audio_cache_size: int = DEFAULT_AUDIO_CACHE_SIZE
@@ -106,11 +139,11 @@ class AppConfig:
 
     @property
     def books_dir(self) -> Path:
-        """Directory holding imported EPUB files."""
+        """Directory holding portable sidecar EPUBs and per-book phoneme JSON files."""
         return (
             self.books_dir_override
             if self.books_dir_override is not None
-            else self.data_dir / "books"
+            else self.vault_dir / "books"
         )
 
     @property
@@ -133,17 +166,13 @@ class AppConfig:
 
     @property
     def settings_path(self) -> Path:
-        """Path to optional human-edited ``settings.json`` configuration."""
-        return self.config_dir / "settings.json"
+        """Path to optional human-edited ``vault/settings.json`` configuration."""
+        return self.vault_dir / "settings.json"
 
     @property
-    def pronunciations_dir(self) -> Path:
-        """Directory holding optional global and per-book pronunciation JSON overrides."""
-        return (
-            self.pronunciations_dir_override
-            if self.pronunciations_dir_override is not None
-            else self.config_dir / "pronunciations"
-        )
+    def global_phonemes_path(self) -> Path:
+        """Path to optional global pronunciation overrides at ``vault/phonemes.json``."""
+        return self.vault_dir / "phonemes.json"
 
     @property
     def chunker_config(self) -> ChunkerConfig:
@@ -154,8 +183,8 @@ class AppConfig:
         )
 
     def ensure_dirs(self) -> None:
-        """Create configured data, books, models, and database parent directories."""
-        for directory in (self.data_dir, self.books_dir, self.models_dir, self.db_path.parent):
+        """Create configured runtime data, models, and database parent directories."""
+        for directory in (self.data_dir, self.models_dir, self.db_path.parent):
             directory.mkdir(parents=True, exist_ok=True)
 
     @classmethod
@@ -163,16 +192,13 @@ class AppConfig:
         """Construct an AppConfig from environment variables with defaults."""
         source = os.environ if env is None else env
         data_dir = _parse_optional_path(source, "MIDNIGHT_DATA_DIR") or DEFAULT_DATA_DIR
-        config_dir = _parse_optional_path(source, "MIDNIGHT_CONFIG_DIR") or DEFAULT_CONFIG_DIR
+        vault_dir = _parse_optional_path(source, "MIDNIGHT_VAULT_DIR") or DEFAULT_VAULT_DIR
         return cls(
             data_dir=data_dir,
-            config_dir=config_dir,
+            vault_dir=vault_dir,
             books_dir_override=_parse_optional_path(source, "MIDNIGHT_BOOKS_DIR"),
             models_dir_override=_parse_optional_path(source, "MIDNIGHT_MODEL_DIR"),
             db_path_override=_parse_optional_path(source, "MIDNIGHT_DB_PATH"),
-            pronunciations_dir_override=_parse_optional_path(
-                source, "MIDNIGHT_PRONUNCIATIONS_DIR"
-            ),
             target_chunk_chars=_parse_int(
                 source, ENV_TARGET_CHUNK_CHARS, DEFAULT_TARGET_CHUNK_CHARS
             ),
@@ -187,11 +213,12 @@ class AppConfig:
         )
 
 
-def seed_config_files(config: AppConfig) -> Path:
-    """Create config dirs and starter JSON files when missing without overwriting existing ones."""
-    config.config_dir.mkdir(parents=True, exist_ok=True)
+def seed_vault_files(config: AppConfig) -> Path:
+    """Create vault dirs and starter JSON files when missing without overwriting existing ones."""
+    config.vault_dir.mkdir(parents=True, exist_ok=True)
     config.settings_path.parent.mkdir(parents=True, exist_ok=True)
-    config.pronunciations_dir.mkdir(parents=True, exist_ok=True)
+    config.global_phonemes_path.parent.mkdir(parents=True, exist_ok=True)
+    config.books_dir.mkdir(parents=True, exist_ok=True)
 
     starter_settings = {
         "target_chars": config.target_chunk_chars,
@@ -204,14 +231,13 @@ def seed_config_files(config: AppConfig) -> Path:
     except FileExistsError:
         pass
 
-    global_pron_path = config.pronunciations_dir / "global.json"
     try:
-        with global_pron_path.open("x", encoding="utf-8") as handle:
+        with config.global_phonemes_path.open("x", encoding="utf-8") as handle:
             handle.write("{}\n")
     except FileExistsError:
         pass
 
-    return config.config_dir.resolve()
+    return config.vault_dir.resolve()
 
 
 def _stat_signature(path: Path) -> _FileSignature:
@@ -287,7 +313,7 @@ def _parse_custom_voices(raw: object, path: Path) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class UserSettings:
-    """Live-reloaded user overrides from ``config/settings.json``."""
+    """Live-reloaded user overrides from ``vault/settings.json``."""
 
     target_chars: int | None = None
     max_chars: int | None = None
@@ -295,7 +321,7 @@ class UserSettings:
 
 
 class UserSettingsStore:
-    """Live-reloading store for optional ``config/settings.json`` overrides."""
+    """Live-reloading store for optional ``vault/settings.json`` overrides."""
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self.settings_path = (

@@ -34,7 +34,14 @@ from midnight_radio.chunker.scanner import (
     format_oov_report,
     scan_book_oov,
 )
-from midnight_radio.config import DEFAULT_SPEED, DEFAULT_VOICE, MAX_SPEED, MIN_SPEED, AppConfig
+from midnight_radio.config import (
+    DEFAULT_SPEED,
+    DEFAULT_VOICE,
+    MAX_SPEED,
+    MIN_SPEED,
+    AppConfig,
+    sanitize_vault_stem,
+)
 from midnight_radio.models import ParsedBook, ParsedChapter
 from midnight_radio.parsers import BookParseError, EpubParser
 from midnight_radio.storage import LibraryStore
@@ -749,7 +756,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional output path for the generated pronunciation prompt when using --oov "
-            "(default: config/pronunciations/_scan_prompt.txt)"
+            "(default: vault/_scan_prompt.txt)"
         ),
     )
     return parser
@@ -789,10 +796,11 @@ def _build_kokoro_hooks(
 def _load_book_from_args(
     args: argparse.Namespace,
     app_cfg: AppConfig,
-) -> tuple[ParsedBook, str | None] | int:
+) -> tuple[ParsedBook, str | None, str | None] | int:
     if args.epub_path is not None:
         try:
-            return EpubParser().parse(args.epub_path), None
+            parsed = EpubParser().parse(args.epub_path)
+            return parsed, None, sanitize_vault_stem(args.epub_path.stem)
         except (FileNotFoundError, BookParseError) as exc:
             print(f"Failed to parse EPUB: {exc}", file=sys.stderr)
             return 1
@@ -832,7 +840,7 @@ def _load_book_from_args(
             for ch in chapters
         ],
     )
-    return parsed, record.id
+    return parsed, record.id, record.vault_stem or sanitize_vault_stem(record.title)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -894,7 +902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     loaded = _load_book_from_args(args, app_cfg)
     if isinstance(loaded, int):
         return loaded
-    book, book_id = loaded
+    book, book_id, vault_stem = loaded
 
     try:
         chapter_indices = (
@@ -925,12 +933,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             british=british,
             lexicon_lookup=lookup,
             book_id=book_id,
+            vault_stem=vault_stem,
         )
-        prompt_text = build_pronunciation_prompt(report, book_id=book_id)
+        prompt_text = build_pronunciation_prompt(report, vault_stem=vault_stem)
         out_path = (
             args.out
             if args.out is not None
-            else (app_cfg.pronunciations_dir / "_scan_prompt.txt")
+            else (app_cfg.vault_dir / "_scan_prompt.txt")
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(prompt_text, encoding="utf-8")

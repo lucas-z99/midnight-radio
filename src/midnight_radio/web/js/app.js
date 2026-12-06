@@ -7,9 +7,11 @@ import {
   fetchHealth,
   fetchVoices,
   getChunkerOverrides,
-  openConfigFolder,
+  openVaultFolder,
   saveProgress,
+  scanVaultBooks,
   startModelDownload,
+  syncVaultToGitHub,
   uploadBook,
   uploadBookPronunciations,
 } from "./api.js";
@@ -70,7 +72,11 @@ document.addEventListener("DOMContentLoaded", () => {
     downloadPromptBtn: document.getElementById("download-prompt-btn"),
     importPronunciationsBtn: document.getElementById("import-pronunciations-btn"),
     pronunciationsFileInput: document.getElementById("pronunciations-file-input"),
-    openConfigBtn: document.getElementById("open-config-btn"),
+    openVaultBtn: document.getElementById("open-vault-btn"),
+    scanVaultBtn: document.getElementById("scan-vault-btn"),
+    scanVaultLabel: document.getElementById("scan-vault-label"),
+    syncVaultBtn: document.getElementById("sync-vault-btn"),
+    syncVaultLabel: document.getElementById("sync-vault-label"),
     overlayBackdrop: document.getElementById("overlay-backdrop"),
     epubDropzone: document.getElementById("epub-dropzone"),
     epubFileInput: document.getElementById("epub-file-input"),
@@ -117,7 +123,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const state = {
     mode: "library", // "library" | "reader"
-    health: { status: "ready", error: null },
+    health: { status: "ready", error: null, vaultGitEnabled: false },
     voices: [],
     books: [],
     currentBook: null,
@@ -132,7 +138,9 @@ document.addEventListener("DOMContentLoaded", () => {
     toolsMenuOpen: false,
     isDownloadingPrompt: false,
     isImportingPronunciations: false,
-    isOpeningConfig: false,
+    isOpeningVault: false,
+    isScanningVault: false,
+    isSyncingVault: false,
     readerFont: DEFAULT_READER_FONT,
     readerFontSize: DEFAULT_READER_SIZE,
     confirmDeleteBookId: null,
@@ -273,6 +281,11 @@ document.addEventListener("DOMContentLoaded", () => {
     syncOverlayUI();
   }
 
+  function renderVaultSyncControl() {
+    if (!els.syncVaultBtn) return;
+    els.syncVaultBtn.hidden = !state.health.vaultGitEnabled;
+  }
+
   function renderHealthBanner() {
     const { status, error } = state.health;
     if (status === "ready") {
@@ -335,8 +348,10 @@ document.addEventListener("DOMContentLoaded", () => {
       state.health = {
         status: next.status || "missing_model",
         error: next.error || null,
+        vaultGitEnabled: Boolean(next.vault_git_enabled),
       };
       renderHealthBanner();
+      renderVaultSyncControl();
       if (announceReady && prevStatus !== "ready" && state.health.status === "ready") {
         showToast("Kokoro voice model downloaded and ready.");
         await refreshVoices();
@@ -353,6 +368,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.health = {
         status: result.status || "loading",
         error: result.error || null,
+        vaultGitEnabled: state.health.vaultGitEnabled,
       };
       renderHealthBanner();
       if (state.health.status === "ready") {
@@ -1096,21 +1112,92 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function handleOpenConfigFolder() {
-    if (state.isOpeningConfig) return;
-    state.isOpeningConfig = true;
-    els.openConfigBtn.disabled = true;
+  async function handleOpenVaultFolder() {
+    if (state.isOpeningVault) return;
+    state.isOpeningVault = true;
+    els.openVaultBtn.disabled = true;
     try {
-      const result = await openConfigFolder();
-      const openedPath = result?.path || "config";
-      showToast(`Opened config folder: ${openedPath}`);
+      const result = await openVaultFolder();
+      const openedPath = result?.path || "vault";
+      showToast(`Opened vault folder: ${openedPath}`);
     } catch (err) {
-      showToast(err?.detail || err?.message || "Could not open config folder.", {
+      showToast(err?.detail || err?.message || "Could not open vault folder.", {
         isError: true,
       });
     } finally {
-      state.isOpeningConfig = false;
-      els.openConfigBtn.disabled = false;
+      state.isOpeningVault = false;
+      els.openVaultBtn.disabled = false;
+    }
+  }
+
+  async function handleScanVaultBooks() {
+    if (state.isScanningVault) return;
+    state.isScanningVault = true;
+    if (els.scanVaultBtn) {
+      els.scanVaultBtn.disabled = true;
+      els.scanVaultBtn.setAttribute("aria-busy", "true");
+    }
+    if (els.scanVaultLabel) {
+      els.scanVaultLabel.textContent = "Scanning…";
+    }
+    try {
+      const result = await scanVaultBooks();
+      const imported = Number(result?.imported ?? 0);
+      await refreshBooks();
+      const msg =
+        imported === 0
+          ? "Vault scan complete: 0 new books found."
+          : `Imported ${imported} new ${imported === 1 ? "book" : "books"} from vault.`;
+      showToast(msg);
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+    } catch (err) {
+      showToast(err?.detail || err?.message || "Failed to scan vault books.", {
+        isError: true,
+      });
+    } finally {
+      state.isScanningVault = false;
+      if (els.scanVaultBtn) {
+        els.scanVaultBtn.disabled = false;
+        els.scanVaultBtn.removeAttribute("aria-busy");
+      }
+      if (els.scanVaultLabel) {
+        els.scanVaultLabel.textContent = "Scan vault books";
+      }
+    }
+  }
+
+  async function handleSyncVault() {
+    if (state.isSyncingVault || !state.health.vaultGitEnabled) return;
+    state.isSyncingVault = true;
+    if (els.syncVaultBtn) {
+      els.syncVaultBtn.disabled = true;
+      els.syncVaultBtn.setAttribute("aria-busy", "true");
+    }
+    if (els.syncVaultLabel) {
+      els.syncVaultLabel.textContent = "Syncing…";
+    }
+    try {
+      const result = await syncVaultToGitHub();
+      showToast(result?.message || "Backed up vault to GitHub");
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+    } catch (err) {
+      showToast(err?.detail || err?.message || "Failed to sync vault to GitHub.", {
+        isError: true,
+      });
+      if (err?.status === 400) {
+        void refreshHealth();
+      }
+    } finally {
+      state.isSyncingVault = false;
+      if (els.syncVaultBtn) {
+        els.syncVaultBtn.disabled = false;
+        els.syncVaultBtn.removeAttribute("aria-busy");
+      }
+      if (els.syncVaultLabel) {
+        els.syncVaultLabel.textContent = "Sync vault to GitHub";
+      }
     }
   }
 
@@ -1146,6 +1233,9 @@ document.addEventListener("DOMContentLoaded", () => {
       state.libraryDrawerOpen = false;
       state.tocDrawerOpenMobile = false;
       syncOverlayUI();
+      if (state.toolsMenuOpen) {
+        void refreshHealth();
+      }
     });
 
     for (const pill of els.fontPills) {
@@ -1170,12 +1260,26 @@ document.addEventListener("DOMContentLoaded", () => {
       stepReaderFontSize(READER_SIZE_STEP);
     });
 
-    els.openConfigBtn.addEventListener("click", (e) => {
+    els.openVaultBtn.addEventListener("click", (e) => {
       blurPointerButton(e);
       state.toolsMenuOpen = false;
       syncOverlayUI();
-      void handleOpenConfigFolder();
+      void handleOpenVaultFolder();
     });
+
+    if (els.scanVaultBtn) {
+      els.scanVaultBtn.addEventListener("click", (e) => {
+        blurPointerButton(e);
+        void handleScanVaultBooks();
+      });
+    }
+
+    if (els.syncVaultBtn) {
+      els.syncVaultBtn.addEventListener("click", (e) => {
+        blurPointerButton(e);
+        void handleSyncVault();
+      });
+    }
 
     els.downloadPromptBtn.addEventListener("click", (e) => {
       blurPointerButton(e);

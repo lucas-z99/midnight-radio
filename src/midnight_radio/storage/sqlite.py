@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from midnight_radio.config import sanitize_vault_stem
 from midnight_radio.models import (
     BookRecord,
     BookSummary,
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS books (
     file_hash TEXT NOT NULL UNIQUE,
     epub_path TEXT NOT NULL,
     chapter_count INTEGER NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    vault_stem TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS chapters (
@@ -69,7 +71,19 @@ def _row_to_book(row: sqlite3.Row) -> BookRecord:
         epub_path=str(row["epub_path"]),
         chapter_count=int(row["chapter_count"]),
         created_at=str(row["created_at"]),
+        vault_stem=str(row["vault_stem"]),
     )
+
+
+def _disambiguate_stem(base: str, taken_lower: set[str]) -> str:
+    if base.lower() not in taken_lower:
+        return base
+    suffix = 2
+    while True:
+        candidate = f"{base} ({suffix})"
+        if candidate.lower() not in taken_lower:
+            return candidate
+        suffix += 1
 
 
 def _row_to_reading_state(row: sqlite3.Row, *, prefix: str = "") -> ReadingState:
@@ -110,6 +124,42 @@ class LibraryStore:
     def _init_schema(self) -> None:
         with self._connection() as conn:
             conn.executescript(_SCHEMA_SQL)
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(books)").fetchall()
+            }
+            if "vault_stem" not in columns:
+                conn.execute(
+                    "ALTER TABLE books ADD COLUMN vault_stem TEXT NOT NULL DEFAULT ''"
+                )
+
+            existing_stems = {
+                str(row["vault_stem"]).strip().lower()
+                for row in conn.execute(
+                    "SELECT vault_stem FROM books WHERE TRIM(vault_stem) != ''"
+                ).fetchall()
+            }
+            missing_rows = conn.execute(
+                """
+                SELECT id, title
+                FROM books
+                WHERE vault_stem IS NULL OR TRIM(vault_stem) = ''
+                ORDER BY created_at ASC, rowid ASC
+                """
+            ).fetchall()
+            for row in missing_rows:
+                base = sanitize_vault_stem(str(row["title"]))
+                resolved = _disambiguate_stem(base, existing_stems)
+                existing_stems.add(resolved.lower())
+                conn.execute(
+                    "UPDATE books SET vault_stem = ? WHERE id = ?",
+                    (resolved, str(row["id"])),
+                )
+
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_books_vault_stem "
+                "ON books(vault_stem COLLATE NOCASE);"
+            )
 
     def save_book(
         self,
@@ -117,6 +167,7 @@ class LibraryStore:
         *,
         epub_path: Path | str,
         book_id: str | None = None,
+        vault_stem: str | None = None,
     ) -> SaveBookResult:
         """Persist a parsed book and its chapters idempotently by content hash."""
         if book_id is not None and not book_id.strip():
@@ -126,6 +177,7 @@ class LibraryStore:
         created_at = _utc_now_iso()
         stored_path = str(epub_path)
         chapter_count = len(parsed.chapters)
+        resolved_stem = ""
 
         try:
             with self._connection() as conn:
@@ -136,12 +188,26 @@ class LibraryStore:
                 if existing_row is not None:
                     return SaveBookResult(book=_row_to_book(existing_row), already_exists=True)
 
+                if vault_stem is not None:
+                    resolved_stem = sanitize_vault_stem(vault_stem)
+                else:
+                    taken = {
+                        str(row["vault_stem"]).strip().lower()
+                        for row in conn.execute("SELECT vault_stem FROM books").fetchall()
+                        if str(row["vault_stem"]).strip()
+                    }
+                    resolved_stem = _disambiguate_stem(
+                        sanitize_vault_stem(parsed.title),
+                        taken,
+                    )
+
                 conn.execute(
                     """
                     INSERT INTO books (
-                        id, title, author, file_hash, epub_path, chapter_count, created_at
+                        id, title, author, file_hash, epub_path, chapter_count,
+                        created_at, vault_stem
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         resolved_id,
@@ -151,6 +217,7 @@ class LibraryStore:
                         stored_path,
                         chapter_count,
                         created_at,
+                        resolved_stem,
                     ),
                 )
                 chapter_rows = [
@@ -187,6 +254,7 @@ class LibraryStore:
                 epub_path=stored_path,
                 chapter_count=chapter_count,
                 created_at=created_at,
+                vault_stem=resolved_stem,
             ),
             already_exists=False,
         )
@@ -213,6 +281,44 @@ class LibraryStore:
                 (file_hash,),
             ).fetchone()
             return _row_to_book(row) if row is not None else None
+
+    def get_book_by_vault_stem(self, vault_stem: str) -> BookRecord | None:
+        """Fetch a book record matching ``vault_stem`` case-insensitively, or None."""
+        cleaned = vault_stem.strip()
+        if not cleaned:
+            return None
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM books WHERE LOWER(vault_stem) = LOWER(?) LIMIT 1",
+                (cleaned,),
+            ).fetchone()
+            return _row_to_book(row) if row is not None else None
+
+    def list_vault_stems(self) -> set[str]:
+        """Return all non-empty ``vault_stem`` values currently registered in SQLite."""
+        with self._connection() as conn:
+            rows = conn.execute("SELECT vault_stem FROM books").fetchall()
+        return {str(row["vault_stem"]).strip() for row in rows if str(row["vault_stem"]).strip()}
+
+    def resolve_unique_vault_stem(
+        self,
+        desired_name: str,
+        *,
+        existing_epub_dir: Path | None = None,
+    ) -> str:
+        """Sanitize ``desired_name`` and disambiguate against SQLite and existing EPUBs."""
+        base = sanitize_vault_stem(desired_name)
+        taken = {stem.lower() for stem in self.list_vault_stems()}
+        if existing_epub_dir is not None and existing_epub_dir.is_dir():
+            for entry in existing_epub_dir.iterdir():
+                if (
+                    entry.is_file()
+                    and not entry.name.startswith(".")
+                    and entry.suffix.lower() == ".epub"
+                    and entry.stem.strip()
+                ):
+                    taken.add(entry.stem.strip().lower())
+        return _disambiguate_stem(base, taken)
 
     def list_books(self) -> list[BookSummary]:
         """List all library books paired with their saved reading state."""

@@ -13,15 +13,16 @@ from ebooklib import epub
 from midnight_radio.chunker import ChunkerConfig
 from midnight_radio.config import (
     DEFAULT_AUDIO_CACHE_SIZE,
-    DEFAULT_CONFIG_DIR,
     DEFAULT_DATA_DIR,
     DEFAULT_MAX_CHUNK_CHARS,
     DEFAULT_SPEED,
     DEFAULT_TARGET_CHUNK_CHARS,
+    DEFAULT_VAULT_DIR,
     DEFAULT_VOICE,
     AppConfig,
     UserSettings,
     UserSettingsStore,
+    sanitize_vault_stem,
 )
 from midnight_radio.models import Paragraph, ParsedBook, ParsedChapter
 from midnight_radio.parsers import EpubParser
@@ -62,10 +63,10 @@ def _make_parsed_book(
 def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     default_cfg = AppConfig()
     assert default_cfg.data_dir == DEFAULT_DATA_DIR
-    assert default_cfg.config_dir == DEFAULT_CONFIG_DIR
-    assert default_cfg.settings_path == DEFAULT_CONFIG_DIR / "settings.json"
-    assert default_cfg.pronunciations_dir == DEFAULT_CONFIG_DIR / "pronunciations"
-    assert default_cfg.books_dir == DEFAULT_DATA_DIR / "books"
+    assert default_cfg.vault_dir == DEFAULT_VAULT_DIR
+    assert default_cfg.settings_path == DEFAULT_VAULT_DIR / "settings.json"
+    assert default_cfg.global_phonemes_path == DEFAULT_VAULT_DIR / "phonemes.json"
+    assert default_cfg.books_dir == DEFAULT_VAULT_DIR / "books"
     assert default_cfg.models_dir == DEFAULT_DATA_DIR / "models"
     assert default_cfg.db_path == DEFAULT_DATA_DIR / "library.db"
     assert default_cfg.target_chunk_chars == DEFAULT_TARGET_CHUNK_CHARS
@@ -76,7 +77,7 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
 
     env = {
         "MIDNIGHT_DATA_DIR": str(tmp_path / "custom_data"),
-        "MIDNIGHT_CONFIG_DIR": str(tmp_path / "custom_config"),
+        "MIDNIGHT_VAULT_DIR": str(tmp_path / "custom_vault"),
         "MIDNIGHT_BOOKS_DIR": str(tmp_path / "books_override"),
         "MIDNIGHT_MODEL_DIR": str(tmp_path / "models_override"),
         "MIDNIGHT_DB_PATH": str(tmp_path / "db_override" / "lib.sqlite"),
@@ -88,9 +89,9 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     }
     cfg = AppConfig.from_env(env)
     assert cfg.data_dir == tmp_path / "custom_data"
-    assert cfg.config_dir == tmp_path / "custom_config"
-    assert cfg.settings_path == tmp_path / "custom_config" / "settings.json"
-    assert cfg.pronunciations_dir == tmp_path / "custom_config" / "pronunciations"
+    assert cfg.vault_dir == tmp_path / "custom_vault"
+    assert cfg.settings_path == tmp_path / "custom_vault" / "settings.json"
+    assert cfg.global_phonemes_path == tmp_path / "custom_vault" / "phonemes.json"
     assert cfg.books_dir == tmp_path / "books_override"
     assert cfg.models_dir == tmp_path / "models_override"
     assert cfg.db_path == tmp_path / "db_override" / "lib.sqlite"
@@ -100,21 +101,12 @@ def test_app_config_defaults_dirs_and_from_env(tmp_path: Path) -> None:
     assert cfg.default_voice == "bf_emma"
     assert cfg.default_speed == 1.25
 
-    override_pron_cfg = AppConfig.from_env(
-        {
-            "MIDNIGHT_CONFIG_DIR": str(tmp_path / "custom_config"),
-            "MIDNIGHT_PRONUNCIATIONS_DIR": str(tmp_path / "pron_override"),
-        }
-    )
-    assert override_pron_cfg.pronunciations_dir == tmp_path / "pron_override"
-
     cfg.ensure_dirs()
     assert cfg.data_dir.is_dir()
-    assert cfg.books_dir.is_dir()
     assert cfg.models_dir.is_dir()
     assert cfg.db_path.parent.is_dir()
-    assert not cfg.config_dir.exists()
-    assert not cfg.pronunciations_dir.exists()
+    assert not cfg.vault_dir.exists()
+    assert not cfg.books_dir.exists()
 
 
 def test_user_settings_store_defaults_live_reload_malformed_and_custom_voices(
@@ -414,8 +406,9 @@ def test_delete_book_cascades_and_unlinks_file(tmp_path: Path) -> None:
 
 
 def test_end_to_end_parse_save_and_reload(tmp_path: Path) -> None:
-    cfg = AppConfig(data_dir=tmp_path / "data")
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     cfg.ensure_dirs()
+    cfg.books_dir.mkdir(parents=True, exist_ok=True)
 
     epub_path = cfg.books_dir / "story.epub"
     book = epub.EpubBook()
@@ -490,3 +483,96 @@ def test_get_chapters_and_get_latest_book(tmp_path: Path) -> None:
     assert chapters[1].paragraphs == [
         Paragraph(index=0, kind="blockquote", text="Quoted wisdom — café.")
     ]
+
+
+def test_sanitize_vault_stem() -> None:
+    assert sanitize_vault_stem("The Brothers Karamazov") == "The Brothers Karamazov"
+    assert sanitize_vault_stem('  Crime: "Vol. 1" / Part? <2>* |  ') == "Crime Vol. 1 Part 2"
+    assert sanitize_vault_stem("Café\t\n—  Łódź...") == "Café — Łódź"
+    assert sanitize_vault_stem("...   ...") == "book"
+    assert sanitize_vault_stem("CON") == "CON_"
+    assert sanitize_vault_stem("aux.txt") == "aux.txt_"
+    assert sanitize_vault_stem("lpt3") == "lpt3_"
+    assert len(sanitize_vault_stem("A" * 200, max_length=50)) == 50
+
+
+def test_library_store_vault_stem_disambiguation_and_legacy_migration(
+    tmp_path: Path,
+) -> None:
+    store = LibraryStore(tmp_path / "library.db")
+    b1 = store.save_book(
+        _make_parsed_book(title="Crime: Vol. 1", file_hash="h1"),
+        epub_path=tmp_path / "books" / "Crime Vol. 1.epub",
+        book_id="id-1",
+    ).book
+    b2 = store.save_book(
+        _make_parsed_book(title="Crime: Vol. 1", file_hash="h2"),
+        epub_path=tmp_path / "books" / "Crime Vol. 1 (2).epub",
+        book_id="id-2",
+    ).book
+    assert b1.vault_stem == "Crime Vol. 1"
+    assert b2.vault_stem == "Crime Vol. 1 (2)"
+    assert store.get_book_by_vault_stem("crime vol. 1") == b1
+    assert store.list_vault_stems() == {"Crime Vol. 1", "Crime Vol. 1 (2)"}
+
+    books_dir = tmp_path / "books"
+    books_dir.mkdir(parents=True, exist_ok=True)
+    (books_dir / "Crime Vol. 1 (3).epub").write_bytes(b"stub")
+    assert (
+        store.resolve_unique_vault_stem("Crime: Vol. 1", existing_epub_dir=books_dir)
+        == "Crime Vol. 1 (4)"
+    )
+
+    # Legacy DB without vault_stem column is safely altered and backfilled
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                file_hash TEXT NOT NULL UNIQUE,
+                epub_path TEXT NOT NULL,
+                chapter_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE chapters (
+                book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                chapter_index INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                paragraphs_json TEXT NOT NULL,
+                PRIMARY KEY (book_id, chapter_index)
+            );
+            CREATE TABLE reading_state (
+                book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+                chapter_index INTEGER NOT NULL,
+                paragraph_index INTEGER NOT NULL,
+                char_offset INTEGER NOT NULL,
+                voice TEXT NOT NULL,
+                speed REAL NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO books VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("leg-1", "Crime: Vol. 1", "Author", "fh1", "old1.epub", 1, "2026-01-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO books VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("leg-2", "Crime: Vol. 1", "Author", "fh2", "old2.epub", 1, "2026-01-02T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO books VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("leg-3", "///", "Author", "fh3", "old3.epub", 1, "2026-01-03T00:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    migrated = LibraryStore(legacy_db)
+    assert migrated.get_book("leg-1").vault_stem == "Crime Vol. 1"  # type: ignore[union-attr]
+    assert migrated.get_book("leg-2").vault_stem == "Crime Vol. 1 (2)"  # type: ignore[union-attr]
+    assert migrated.get_book("leg-3").vault_stem == "book"  # type: ignore[union-attr]

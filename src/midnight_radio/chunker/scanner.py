@@ -199,6 +199,7 @@ class OovReport:
     british: bool = False
     book_author: str = ""
     book_id: str | None = None
+    vault_stem: str | None = None
     total_cap_occurrences: int = 0
     unique_cap_words: int = 0
     top_capitalized: list[CapitalizedWord] = field(default_factory=list)
@@ -210,6 +211,7 @@ class OovReport:
             "book_title": self.book_title,
             "book_author": self.book_author,
             "book_id": self.book_id,
+            "vault_stem": self.vault_stem,
             "chapters_analyzed": self.chapters_analyzed,
             "total_words": self.total_words,
             "unique_words": self.unique_words,
@@ -310,6 +312,7 @@ def scan_chapters_pronunciations(
     book_title: str,
     book_author: str = "",
     book_id: str | None = None,
+    vault_stem: str | None = None,
     oov_limit: int = DEFAULT_OOV_LIMIT,
     cap_limit: int = DEFAULT_CAP_LIMIT,
     british: bool = False,
@@ -432,6 +435,7 @@ def scan_chapters_pronunciations(
         british=british,
         book_author=book_author,
         book_id=book_id,
+        vault_stem=vault_stem,
         total_cap_occurrences=total_cap_occurrences,
         unique_cap_words=len(all_cap),
         top_capitalized=top_capitalized,
@@ -449,6 +453,7 @@ def scan_book_oov(
     lexicon_lookup: LexiconLookup | None = None,
     word_known: WordKnownChecker | None = None,
     book_id: str | None = None,
+    vault_stem: str | None = None,
 ) -> OovReport:
     """Scan normalized chapter text and return top OOV and capitalized words."""
     if chapter_indices is None:
@@ -466,6 +471,7 @@ def scan_book_oov(
         book_title=book.title,
         book_author=book.author,
         book_id=book_id,
+        vault_stem=vault_stem,
         oov_limit=limit,
         cap_limit=cap_limit,
         british=british,
@@ -538,26 +544,27 @@ def format_oov_report(report: OovReport) -> str:
         )
 
     target_file = (
-        f"config/pronunciations/{report.book_id}.json"
-        if report.book_id
-        else "config/pronunciations/<book_id>.json"
+        f"vault/books/{report.vault_stem}.json"
+        if report.vault_stem
+        else "vault/books/<vault_stem>.json"
     )
     lines.append("")
-    lines.append(f"Tip: Add overrides to config/pronunciations/global.json or {target_file}.")
+    lines.append(f"Tip: Add overrides to vault/phonemes.json or {target_file}.")
     return "\n".join(lines)
 
 
 def build_pronunciation_prompt(
     report: OovReport,
     *,
+    vault_stem: str | None = None,
     book_id: str | None = None,
 ) -> str:
     """Build a self-contained plain-text LLM prompt for Misaki pronunciation overrides."""
-    resolved_book_id = book_id if book_id is not None else report.book_id
+    resolved_stem = vault_stem if vault_stem is not None else report.vault_stem
     target_filename = (
-        f"config/pronunciations/{resolved_book_id}.json"
-        if resolved_book_id
-        else "config/pronunciations/<book_id>.json"
+        f"vault/books/{resolved_stem}.json"
+        if resolved_stem
+        else "vault/books/<vault_stem>.json"
     )
     accent = "en-gb" if report.british else "en-us"
     author = report.book_author.strip() or "Unknown"

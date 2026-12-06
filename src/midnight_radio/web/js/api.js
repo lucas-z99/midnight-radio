@@ -258,11 +258,31 @@ export function uploadBookPronunciations(bookId, overrides) {
 }
 
 /**
- * Seed missing config files and open the user-editable config directory in the OS file manager.
+ * Seed missing vault files and open the user-editable vault directory in the OS file manager.
  * @returns {Promise<{ path: string }>}
  */
-export function openConfigFolder() {
-  return requestJson("/api/system/open-config", {
+export function openVaultFolder() {
+  return requestJson("/api/system/open-vault", {
+    method: "POST",
+  });
+}
+
+/**
+ * Scan vault/books/*.epub and import any new books into the library.
+ * @returns {Promise<{ imported: number, total: number }>}
+ */
+export function scanVaultBooks() {
+  return requestJson("/api/system/scan-vault", {
+    method: "POST",
+  });
+}
+
+/**
+ * Commit and push changes in the optional vault/ Git repository.
+ * @returns {Promise<{ status: "pushed" | "up_to_date", message: string }>}
+ */
+export function syncVaultToGitHub() {
+  return requestJson("/api/system/sync-vault", {
     method: "POST",
   });
 }
