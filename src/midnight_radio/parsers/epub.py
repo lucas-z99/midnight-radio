@@ -43,6 +43,60 @@ _EXTERNAL_HREF_SCHEMES = ("http://", "https://", "mailto:", "tel:", "ftp://", "j
 _BARE_FOOTNOTE_TEXT_RE = re.compile(r"^(?:\[\s*\d{1,3}\s*\]|\d{1,3}|[*†‡§]+)$")
 _TERMINAL_PUNCT = frozenset({".", "?", "!", ":", ";", "\u2026"})
 _TRAILING_CLOSERS = "\"'\u201d\u2019\u00bb\u203a)]} \t\r\n"
+_MAX_SUBTITLE_LENGTH = 120
+_BOLD_TAGS = frozenset({"b", "strong"})
+_ITALIC_TAGS = frozenset({"i", "em"})
+_STYLE_TAGS = _BOLD_TAGS | _ITALIC_TAGS
+_HEADING_CLASS_RE = re.compile(
+    r"(?:^|[-_])(?:(?:chapter|chap|ch|book|part|section|sec)[-_]?)?"
+    r"(?:sub[-_]?)?(?:title|head(?:ing|er)?)(?:$|[-_\d])"
+)
+_HEADING_EPUB_TYPES = ("subtitle", "title", "bridgehead")
+_INTERNAL_SENTENCE_PUNCT_RE = re.compile(r"[.!?;…\u2026]")
+_TRAILING_CONTINUATION_PUNCT = frozenset({",", "\u2014", "\u2013", "-"})
+_LEADING_OPENERS = "\"'\u201c\u2018\u00ab\u2039([{ \t\r\n"
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['\u2019-][^\W\d_]+)*")
+_LEADING_LIST_MARKER_RE = re.compile(r"^\([a-z]\)\s+")
+_TITLE_MINOR_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "but",
+        "or",
+        "nor",
+        "for",
+        "yet",
+        "so",
+        "as",
+        "at",
+        "by",
+        "in",
+        "of",
+        "off",
+        "on",
+        "per",
+        "to",
+        "up",
+        "via",
+        "from",
+        "into",
+        "onto",
+        "over",
+        "with",
+        "about",
+        "after",
+        "down",
+        "like",
+        "near",
+        "out",
+        "past",
+        "through",
+        "under",
+        "upon",
+    }
+)
 
 
 def _collapse_ws(text: str) -> str:
@@ -367,12 +421,137 @@ def _strip_non_spoken_elements(body: Tag) -> None:
             el.decompose()
 
 
+def _ends_with_continuation_punct(text: str) -> bool:
+    """Return True when text ends with continuation punctuation like a comma or dash."""
+    core = text.rstrip(_TRAILING_CLOSERS)
+    return bool(core) and core[-1] in _TRAILING_CONTINUATION_PUNCT
+
+
+def _starts_with_uppercase(text: str) -> bool:
+    """Return True when the first non-opening character of text is uppercase."""
+    stripped = text.lstrip(_LEADING_OPENERS)
+    return bool(stripped) and stripped[0].isupper()
+
+
+def _has_heading_or_subtitle_class(tag: Tag) -> bool:
+    """Return True when tag carries heading/subtitle class names or epub:type metadata."""
+    for epub_type in _HEADING_EPUB_TYPES:
+        if _has_epub_type(tag, epub_type):
+            return True
+    for token in _attr_tokens(tag.get("class")):
+        if _HEADING_CLASS_RE.search(token):
+            return True
+    return False
+
+
+def _is_wholly_styled(tag: Tag, style_tags: frozenset[str]) -> bool:
+    """Return True when every alphanumeric text node inside tag sits within style_tags."""
+    has_alnum = False
+    for desc in tag.descendants:
+        # Comment subclasses NavigableString in BeautifulSoup, so skip comments first.
+        if isinstance(desc, Comment):
+            continue
+        if isinstance(desc, NavigableString):
+            text = str(desc)
+            if not any(ch.isalnum() for ch in text):
+                continue
+            has_alnum = True
+            cur = desc.parent
+            found = False
+            while cur is not None and cur is not tag:
+                if isinstance(cur, Tag) and cur.name.lower() in style_tags:
+                    found = True
+                    break
+                cur = cur.parent
+            if not found:
+                return False
+    return has_alnum
+
+
+def _looks_like_title_case_heading(
+    text: str,
+    *,
+    allow_internal_punct: bool = False,
+    require_capitalized_last_word: bool = True,
+) -> bool:
+    """Return True when text resembles a short Title-Case heading or subtitle."""
+    if not text or len(text) > _MAX_SUBTITLE_LENGTH:
+        return False
+    if _ends_with_terminal_punct(text) or _ends_with_continuation_punct(text):
+        return False
+    if not allow_internal_punct and _INTERNAL_SENTENCE_PUNCT_RE.search(text):
+        return False
+    words = _WORD_TOKEN_RE.findall(text)
+    if not words:
+        return False
+    start_idx = 1 if len(words) > 1 and _LEADING_LIST_MARKER_RE.match(text) else 0
+    check_words = words[start_idx:]
+    if not check_words:
+        return False
+    if not check_words[0][0].isupper():
+        return False
+    if require_capitalized_last_word and not check_words[-1][0].isupper():
+        return False
+    cap_count = sum(1 for w in check_words if w[0].isupper())
+    sig_words = [
+        w
+        for idx, w in enumerate(check_words)
+        if idx == 0
+        or (require_capitalized_last_word and idx == len(check_words) - 1)
+        or w.lower() not in _TITLE_MINOR_WORDS
+    ]
+    if (
+        not require_capitalized_last_word
+        and not check_words[-1][0].isupper()
+        and len(sig_words) < 2
+    ):
+        return False
+    sig_cap = sum(1 for w in sig_words if w[0].isupper())
+    return (sig_cap / len(sig_words)) >= 0.8 and (cap_count / len(check_words)) >= 0.5
+
+
+def _promoted_heading_kind(
+    node: Tag,
+    cleaned: str,
+    paragraphs: Sequence[Paragraph],
+) -> ParagraphKind | None:
+    """Promote a styled or heading-classed <p> subtitle to h2/h3 when safe."""
+    if len(cleaned) > _MAX_SUBTITLE_LENGTH or not is_playable(cleaned):
+        return None
+    if _ends_with_terminal_punct(cleaned):
+        return None
+
+    at_section_start = (not paragraphs) or paragraphs[-1].is_heading
+    has_class = _has_heading_or_subtitle_class(node)
+    is_bold = _is_wholly_styled(node, _BOLD_TAGS)
+    is_styled = is_bold or _is_wholly_styled(node, _STYLE_TAGS)
+
+    promote = False
+    if has_class or is_bold:
+        promote = True
+    elif is_styled and not _ends_with_continuation_punct(cleaned):
+        if at_section_start or _looks_like_title_case_heading(
+            cleaned,
+            allow_internal_punct=True,
+            require_capitalized_last_word=False,
+        ):
+            promote = True
+
+    if not promote:
+        return None
+    return "h2" if not paragraphs else "h3"
+
+
 def _extract_standard_paragraphs(body: Tag) -> list[Paragraph]:
     paragraphs: list[Paragraph] = []
 
-    def _emit(kind: ParagraphKind, raw_text: str) -> None:
+    def _emit(kind: ParagraphKind, raw_text: str, source_node: Tag | None = None) -> None:
         cleaned = _collapse_ws(raw_text)
         if cleaned:
+            if kind == "p" and source_node is not None and source_node.name.lower() == "p":
+                promoted = _promoted_heading_kind(source_node, cleaned, paragraphs)
+                if promoted is not None:
+                    kind = promoted
             paragraphs.append(Paragraph(index=len(paragraphs), kind=kind, text=cleaned))
 
     def _walk(node: Tag, inherited_kind: ParagraphKind | None) -> None:
@@ -381,7 +560,11 @@ def _extract_standard_paragraphs(body: Tag) -> list[Paragraph]:
             own_kind = cast(ParagraphKind, tag_name)
             effective_kind = inherited_kind or own_kind
             if not _has_block_descendant(node):
-                _emit(effective_kind, _node_inline_text(node))
+                _emit(
+                    effective_kind,
+                    _node_inline_text(node),
+                    source_node=node if effective_kind == "p" else None,
+                )
                 return
 
             child_inherited = (
@@ -435,6 +618,10 @@ def reflow_paragraphs(paragraphs: Sequence[Paragraph]) -> list[Paragraph]:
                 and is_playable(prev.text)
                 and is_playable(para.text)
                 and not _ends_with_terminal_punct(prev.text)
+                and not (
+                    _looks_like_title_case_heading(prev.text)
+                    and _starts_with_uppercase(para.text)
+                )
             ):
                 merged[-1] = Paragraph(
                     index=prev.index,

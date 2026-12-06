@@ -10,19 +10,28 @@ import pytest
 from ebooklib import epub
 
 from midnight_radio.chunker import (
+    DEFAULT_CAP_LIMIT,
     DEFAULT_MAX_CHUNK_CHARS,
+    DEFAULT_OOV_LIMIT,
     DEFAULT_TARGET_CHUNK_CHARS,
     ENV_MAX_CHUNK_CHARS,
     ENV_TARGET_CHUNK_CHARS,
+    MISAKI_ENGLISH_PHONEME_SYMBOLS,
     ChunkerConfig,
     PronunciationStore,
     apply_pronunciation_overrides,
+    build_misaki_lexicon_checker,
+    build_misaki_lexicon_lookup,
+    build_pronunciation_prompt,
     chunk_chapter,
     chunk_chapter_with_outliers,
+    format_oov_report,
     format_outlier_summary,
     is_playable,
     normalize_for_tts,
     resolve_bookmark_chunk,
+    sanitize_filename_stem,
+    scan_book_oov,
     split_sentences,
     summarize_book_outliers,
     summarize_chapter_outliers,
@@ -30,12 +39,9 @@ from midnight_radio.chunker import (
 from midnight_radio.chunker.bench import (
     KOKORO_PHONEME_LIMIT,
     benchmark_book,
-    build_misaki_lexicon_checker,
     format_benchmark_report,
-    format_oov_report,
     parse_chapter_selection,
     parse_config_spec,
-    scan_book_oov,
 )
 from midnight_radio.chunker.bench import (
     main as bench_main,
@@ -49,6 +55,7 @@ from midnight_radio.models import (
     ParsedBook,
     ParsedChapter,
 )
+from midnight_radio.storage import LibraryStore
 
 
 def _assert_chunk_invariants(
@@ -984,20 +991,25 @@ def test_oov_scanner_lexicon_and_bench_cli(
     assert misaki_checker("FYODOR") is False
     assert misaki_checker("Karamazov") is False
 
-    # CLI --oov and --oov-limit with mocked checker
+    # CLI --oov and --oov-limit with mocked lookup (isolated from repo data/)
+    monkeypatch.setenv("MIDNIGHT_DATA_DIR", str(tmp_path / "cli_data"))
     epub_path = _write_test_epub(tmp_path / "oov_cli.epub")
     import midnight_radio.chunker.bench as bench_module
 
     monkeypatch.setattr(
         bench_module,
-        "_build_oov_checker",
-        lambda *, british=False: (lambda w: w.lower() in {"chapter", "in", "it", "was"}),
+        "_build_lexicon_lookup",
+        lambda *, british=False: (
+            lambda w: f"ph:{w.lower()}" if w.lower() in {"chapter", "in", "it", "was"} else None
+        ),
     )
 
     assert bench_main([str(epub_path), "--oov", "--oov-limit", "5"]) == 0
     cli_out = capsys.readouterr().out
     assert "Midnight Radio OOV Lexicon Scan" in cli_out
     assert "Rank | Word" in cli_out
+    assert "Prompt written to:" in cli_out
+    assert (tmp_path / "cli_data" / "pronunciations" / "_scan_prompt.txt").is_file()
 
     assert bench_main([str(epub_path), "--oov", "--oov-limit", "3", "--json"]) == 0
     oov_json = json.loads(capsys.readouterr().out)
@@ -1005,4 +1017,271 @@ def test_oov_scanner_lexicon_and_bench_cli(
     assert len(oov_json["top_words"]) == 3
 
     assert bench_main([str(epub_path), "--oov", "--oov-limit", "0"]) == 2
+    assert bench_main([str(epub_path), "--oov", "--cap-limit", "-1"]) == 2
+    assert bench_main([str(epub_path), "--out", str(tmp_path / "p.txt")]) == 2
     assert bench_main([str(epub_path), "--oov", "--voice", "xx_bad"]) == 2
+
+
+def test_scanner_mid_sentence_capitalized_filtering_and_oov_deduplication() -> None:
+    assert DEFAULT_OOV_LIMIT == 100
+    assert DEFAULT_CAP_LIMIT == 100
+
+    book = ParsedBook(
+        title="Russian Saga",
+        author="Author Name",
+        file_hash="hash-cap",
+        chapters=[
+            ParsedChapter(
+                chapter_index=0,
+                title="Chapter 1",
+                paragraphs=[
+                    Paragraph(index=0, kind="h1", text="Chapter One — Ivan"),
+                    Paragraph(
+                        index=1,
+                        kind="p",
+                        text=(
+                            "Alyosha met Ivan in Moscow. Next, Dr. Watson greeted Ivan's "
+                            'brother Boris! He whispered, "Never trust Ivan." '
+                            "“Wait,” Boris sighed. I told I'm on Monday in January. "
+                            "NATO and Fyodor watched FYODOR and Smerdyakov."
+                        ),
+                    ),
+                ],
+            )
+        ],
+    )
+
+    phoneme_map = {
+        "chapter": "ʧˈæptəɹ",
+        "one": "wˈʌn",
+        "ivan": "ˈIvən",
+        "ivan's": "ˈIvənz",
+        "in": "ɪn",
+        "moscow": "mˈɑskˌW",
+        "next": "nˈɛkst",
+        "dr": "dˈɑktəɹ",
+        "watson": "wˈɑtsən",
+        "greeted": "ɡɹˈitəd",
+        "brother": "bɹˈʌðəɹ",
+        "boris": "bˈɔɹɪs",
+        "he": "hi",
+        "whispered": "wˈɪspəɹd",
+        "never": "nˈɛvəɹ",
+        "trust": "tɹˈʌst",
+        "wait": "wˈAt",
+        "sighed": "sˈId",
+        "i": "ˈI",
+        "told": "tˈOld",
+        "i'm": "ˌIm",
+        "on": "ˈɑn",
+        "monday": "mˈʌndˌA",
+        "january": "ʤˈænjəwˌɛɹi",
+        "nato": "nˈAtO",
+        "and": "ænd",
+        "watched": "wˈɑʧt",
+        "met": "mˈɛt",
+    }
+
+    report = scan_book_oov(
+        book,
+        limit=1,
+        cap_limit=10,
+        lexicon_lookup=lambda w: phoneme_map.get(w.lower()),
+    )
+
+    # OOVs: Alyosha (1), Fyodor (2: Fyodor + FYODOR), Smerdyakov (1) -> top 1 is Fyodor
+    assert report.unique_oov_words == 3
+    assert [(item.word, item.count) for item in report.top_words] == [("Fyodor", 2)]
+
+    # Mid-sentence capitalized words:
+    # - Alyosha is OOV + paragraph start -> excluded
+    # - Ivan appears mid-sentence 3 times (Ivan, Ivan's->Ivan, Ivan) -> count 3
+    # - Boris appears twice (once mid-sentence, once after `"Wait," `) -> count 2
+    # - Moscow, Watson appear once -> count 1
+    # - Headings, sentence starters (Next, He, I), quote openers ("Never, “Wait),
+    #   contractions (I'm), stopwords (Dr, Monday, January), and NATO are excluded.
+    # - OOVs (Fyodor, Smerdyakov) remain excluded even though oov_limit=1 truncated them.
+    assert [(item.word, item.count, item.phonemes) for item in report.top_capitalized] == [
+        ("Ivan", 3, "ˈIvən"),
+        ("Boris", 2, "bˈɔɹɪs"),
+        ("Moscow", 1, "mˈɑskˌW"),
+        ("Watson", 1, "wˈɑtsən"),
+    ]
+
+    # Real offline misaki[en] lexicon lookup spot check
+    real_lookup = build_misaki_lexicon_lookup(british=False)
+    assert real_lookup("Ivan") == "ˈIvən"
+    assert real_lookup("Karamazov") is None
+
+
+def test_build_pronunciation_prompt_and_filename_sanitizer() -> None:
+    book = ParsedBook(
+        title="The Brothers Karamazov",
+        author="Fyodor Dostoevsky",
+        file_hash="hash-prompt",
+        chapters=[
+            ParsedChapter(
+                chapter_index=0,
+                title="Ch 1",
+                paragraphs=[
+                    Paragraph(
+                        index=0,
+                        kind="p",
+                        text="First, Ivan met Karamazov and Ivan laughed.",
+                    )
+                ],
+            )
+        ],
+    )
+    lex = {
+        "first": "fˈɜɹst",
+        "ivan": "ˈIvən",
+        "met": "mˈɛt",
+        "and": "ænd",
+        "laughed": "lˈæft",
+    }
+    report = scan_book_oov(
+        book,
+        book_id="bk123",
+        lexicon_lookup=lambda w: lex.get(w.lower()),
+    )
+
+    prompt = build_pronunciation_prompt(report)
+    assert "Book: The Brothers Karamazov" in prompt
+    assert "Author: Fyodor Dostoevsky" in prompt
+    assert "Target override file: data/pronunciations/bk123.json" in prompt
+    assert "ONLY a valid JSON object" in prompt
+    assert '"[Word](/phonemes/)"' in prompt
+    assert MISAKI_ENGLISH_PHONEME_SYMBOLS in prompt
+    assert "Karamazov" in prompt
+    assert "Ivan" in prompt
+    assert "ˈIvən" in prompt
+
+    # Fallback target path and empty-table rendering
+    empty_book = ParsedBook(title="Empty", author="", file_hash="h0", chapters=[])
+    empty_report = scan_book_oov(empty_book, lexicon_lookup=lambda _w: "ok")
+    empty_prompt = build_pronunciation_prompt(empty_report)
+    assert "Target override file: data/pronunciations/<book_id>.json" in empty_prompt
+    assert "(None found)" in empty_prompt
+
+    assert sanitize_filename_stem("Crime & Punishment: Vol. 1") == "Crime_Punishment_Vol._1"
+    assert sanitize_filename_stem("Café — Łódź") == "Cafe_odz"
+    assert sanitize_filename_stem("   ***   ") == "book"
+
+
+def test_pronunciation_store_save_book_overrides_atomic_and_validation(
+    tmp_path: Path,
+) -> None:
+    pron_dir = tmp_path / "pronunciations"
+    store = PronunciationStore(pron_dir)
+
+    saved = store.save_book_overrides(
+        "book1",
+        {" Fyodor ": " [Fyodor](/fjˈoʊdɔɹ/) ", "Blank": "   ", "": "ignored"},
+    )
+    assert saved == {"Fyodor": "[Fyodor](/fjˈoʊdɔɹ/)"}
+    assert json.loads((pron_dir / "book1.json").read_text(encoding="utf-8")) == saved
+    assert store.apply("Fyodor spoke.", book_id="book1") == "[Fyodor](/fjˈoʊdɔɹ/) spoke."
+
+    # Rapid second overwrite updates live cache without needing mtime change
+    saved2 = store.save_book_overrides("book1", {"Fyodor": "Fyo-dor"})
+    assert saved2 == {"Fyodor": "Fyo-dor"}
+    assert store.apply("Fyodor spoke.", book_id="book1") == "Fyo-dor spoke."
+
+    for bad_id in ("", "global", "../escape", "sub/dir"):
+        with pytest.raises(ValueError):
+            store.save_book_overrides(bad_id, {"a": "b"})
+
+    with pytest.raises(ValueError):
+        store.save_book_overrides("book1", ["not", "a", "dict"])  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        store.save_book_overrides("book1", {"Fyodor": 123})
+
+
+def test_bench_cli_oov_sqlite_latest_book_and_prompt_overwrite(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("MIDNIGHT_DATA_DIR", str(data_dir))
+    db_path = data_dir / "library.db"
+    store = LibraryStore(db_path)
+
+    book1 = store.save_book(
+        ParsedBook(
+            title="First Novel",
+            author="Author A",
+            file_hash="hash-b1",
+            chapters=[
+                ParsedChapter(
+                    chapter_index=0,
+                    title="One",
+                    paragraphs=[Paragraph(index=0, kind="p", text="Well, Dasha smiled.")],
+                )
+            ],
+        ),
+        epub_path=data_dir / "books" / "b1.epub",
+        book_id="book-one",
+    ).book
+    book2 = store.save_book(
+        ParsedBook(
+            title="Second Novel",
+            author="Author B",
+            file_hash="hash-b2",
+            chapters=[
+                ParsedChapter(
+                    chapter_index=0,
+                    title="One",
+                    paragraphs=[
+                        Paragraph(index=0, kind="p", text="Look, Ivan met Karamazov.")
+                    ],
+                )
+            ],
+        ),
+        epub_path=data_dir / "books" / "b2.epub",
+        book_id="book-two",
+    ).book
+
+    import midnight_radio.chunker.bench as bench_module
+
+    lex = {"well": "wˈɛl", "smiled": "smˈIld", "look": "lˈʊk", "ivan": "ˈIvən", "met": "mˈɛt"}
+    monkeypatch.setattr(
+        bench_module,
+        "_build_lexicon_lookup",
+        lambda *, british=False: (lambda w: lex.get(w.lower())),
+    )
+
+    prompt_file = data_dir / "pronunciations" / "_scan_prompt.txt"
+    assert bench_main(["--latest", "--oov"]) == 0
+    _ = capsys.readouterr()
+    assert prompt_file.is_file()
+    latest_prompt = prompt_file.read_text(encoding="utf-8")
+    assert "Book: Second Novel" in latest_prompt
+    assert f"data/pronunciations/{book2.id}.json" in latest_prompt
+    assert "Karamazov" in latest_prompt
+    assert "Ivan" in latest_prompt
+    assert "ˈIvən" in latest_prompt
+
+    # Running again for book1 overwrites _scan_prompt.txt cleanly
+    assert bench_main(["--book", book1.id, "--oov"]) == 0
+    _ = capsys.readouterr()
+    overwritten_prompt = prompt_file.read_text(encoding="utf-8")
+    assert "Book: First Novel" in overwritten_prompt
+    assert f"data/pronunciations/{book1.id}.json" in overwritten_prompt
+    assert "Dasha" in overwritten_prompt
+    assert "Karamazov" not in overwritten_prompt
+
+    # Custom --out writes to specified file without modifying _scan_prompt.txt
+    custom_out = tmp_path / "custom" / "prompt.txt"
+    assert bench_main(["--latest", "--oov", "--out", str(custom_out)]) == 0
+    _ = capsys.readouterr()
+    assert "Book: Second Novel" in custom_out.read_text(encoding="utf-8")
+    assert "Book: First Novel" in prompt_file.read_text(encoding="utf-8")
+
+    # Validation / missing DB / missing book errors
+    assert bench_main(["--oov"]) == 2
+    assert bench_main(["--latest", "--book", book1.id, "--oov"]) == 2
+    assert bench_main(["--book", "missing-id", "--oov"]) == 1
+    assert bench_main(["--latest", "--db", str(tmp_path / "missing.db"), "--oov"]) == 1

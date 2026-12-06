@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import stat
 import threading
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,6 +202,46 @@ class PronunciationStore:
                 _b_sig, book_entries = self._load_file_locked(book_path)
                 return {**global_entries, **book_entries}
             return dict(global_entries)
+
+    def save_book_overrides(
+        self,
+        book_id: str,
+        overrides: Mapping[str, object],
+    ) -> dict[str, str]:
+        """Validate, atomically write, and cache-refresh ``{book_id}.json`` overrides."""
+        book_path = self._book_path(book_id)
+        if book_path is None:
+            raise ValueError(f"Invalid book_id for pronunciation overrides: {book_id!r}")
+        if not isinstance(overrides, Mapping):
+            raise ValueError("Pronunciation overrides must be a JSON object")
+
+        validated: dict[str, str] = {}
+        for raw_key, raw_val in overrides.items():
+            if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+                raise ValueError(
+                    "Pronunciation overrides must map string words to string replacements"
+                )
+            validated[raw_key] = raw_val
+
+        cleaned = _clean_overrides(validated)
+        payload = json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
+
+        with self._lock:
+            self.pronunciations_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = (
+                self.pronunciations_dir / f".{book_path.name}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, book_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+            self._file_cache[book_path] = (_stat_signature(book_path), dict(cleaned))
+            self._compiled_cache.pop(book_path.name, None)
+
+        return dict(cleaned)
 
     def apply(self, tts_text: str, *, book_id: str | None = None) -> str:
         """Apply mtime-cached pronunciation overrides to ``tts_text``."""

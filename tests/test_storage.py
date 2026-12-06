@@ -305,3 +305,30 @@ def test_end_to_end_parse_save_and_reload(tmp_path: Path) -> None:
     assert state is not None
     assert state.paragraph_index == 1
     assert state.char_offset == 6
+
+
+def test_get_chapters_and_get_latest_book(tmp_path: Path) -> None:
+    store = LibraryStore(tmp_path / "library.db")
+    assert store.get_latest_book() is None
+    assert store.get_chapters("missing") == []
+
+    first = store.save_book(
+        _make_parsed_book(title="First Book", file_hash="hash-1"),
+        epub_path="data/books/b1.epub",
+        book_id="b1",
+    )
+    second = store.save_book(
+        _make_parsed_book(title="Second Book", file_hash="hash-2"),
+        epub_path="data/books/b2.epub",
+        book_id="b2",
+    )
+
+    latest = store.get_latest_book()
+    assert latest == second.book
+
+    chapters = store.get_chapters(first.book.id)
+    assert [ch.chapter_index for ch in chapters] == [0, 1]
+    assert chapters[0].title == "Chapter 1"
+    assert chapters[1].paragraphs == [
+        Paragraph(index=0, kind="blockquote", text="Quoted wisdom — café.")
+    ]

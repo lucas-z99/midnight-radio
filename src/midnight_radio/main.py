@@ -5,18 +5,30 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from midnight_radio.chunker import PronunciationStore, chunk_chapter, is_playable
+from midnight_radio.chunker import (
+    DEFAULT_CAP_LIMIT,
+    DEFAULT_OOV_LIMIT,
+    LexiconLookup,
+    PronunciationStore,
+    build_misaki_lexicon_lookup,
+    build_pronunciation_prompt,
+    chunk_chapter,
+    is_playable,
+    sanitize_filename_stem,
+    scan_chapters_pronunciations,
+)
 from midnight_radio.config import MAX_SPEED, MIN_SPEED, AppConfig
 from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
@@ -30,7 +42,9 @@ from midnight_radio.tts import (
     SynthesisCancelledError,
     TTSEngine,
     TTSService,
+    is_british_voice,
     validate_speed,
+    validate_voice_spec,
 )
 
 _PLACEHOLDER_HTML = """<!DOCTYPE html>
@@ -134,6 +148,7 @@ def create_app(
     engine: TTSEngine | None = None,
     tts_service: TTSService | None = None,
     pronunciation_store: PronunciationStore | None = None,
+    lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
     static_dir: Path | None = None,
 ) -> FastAPI:
     """Construct and wire the FastAPI application without eager disk writes on import."""
@@ -150,6 +165,25 @@ def create_app(
     resolved_pronunciations = pronunciation_store or PronunciationStore(
         resolved_config.pronunciations_dir
     )
+    resolved_lexicon_factory: Callable[[bool], LexiconLookup] = (
+        lexicon_lookup_factory
+        if lexicon_lookup_factory is not None
+        else (lambda british: build_misaki_lexicon_lookup(british=british))
+    )
+    lexicon_cache: dict[bool, LexiconLookup] = {}
+    lexicon_lock = threading.Lock()
+
+    def _get_lexicon_lookup(british: bool) -> LexiconLookup:
+        cached = lexicon_cache.get(british)
+        if cached is not None:
+            return cached
+        with lexicon_lock:
+            cached = lexicon_cache.get(british)
+            if cached is None:
+                cached = resolved_lexicon_factory(british)
+                lexicon_cache[british] = cached
+            return cached
+
     resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
 
     @asynccontextmanager
@@ -167,6 +201,7 @@ def create_app(
     app.state.parser = resolved_parser
     app.state.tts_service = resolved_tts_service
     app.state.pronunciation_store = resolved_pronunciations
+    app.state.lexicon_lookup_factory = resolved_lexicon_factory
     app.state.static_dir = resolved_static_dir
 
     app.mount(
@@ -357,6 +392,93 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return _reading_state_to_dict(state)
+
+    @app.get("/api/books/{book_id}/pronunciation-prompt")
+    async def get_pronunciation_prompt(
+        book_id: str,
+        oov_limit: Annotated[int, Query(ge=1, le=1000)] = DEFAULT_OOV_LIMIT,
+        cap_limit: Annotated[int, Query(ge=0, le=1000)] = DEFAULT_CAP_LIMIT,
+        voice: str | None = None,
+    ) -> Response:
+        if voice is not None:
+            try:
+                validate_voice_spec(voice)
+            except InvalidVoiceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        library = _get_store(app)
+        book = library.get_book(book_id)
+        if book is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+
+        if voice is not None:
+            british = is_british_voice(voice)
+        else:
+            reading_state = library.get_reading_state(book_id)
+            if reading_state is not None:
+                try:
+                    british = is_british_voice(reading_state.voice)
+                except InvalidVoiceError:
+                    british = is_british_voice(resolved_config.default_voice)
+            else:
+                british = is_british_voice(resolved_config.default_voice)
+
+        def _generate_prompt() -> str:
+            chapters = library.get_chapters(book_id)
+            lookup = _get_lexicon_lookup(british)
+            report = scan_chapters_pronunciations(
+                chapters,
+                book_title=book.title,
+                book_author=book.author,
+                book_id=book.id,
+                oov_limit=oov_limit,
+                cap_limit=cap_limit,
+                british=british,
+                lexicon_lookup=lookup,
+            )
+            return build_pronunciation_prompt(report, book_id=book.id)
+
+        prompt_text = await asyncio.to_thread(_generate_prompt)
+        filename = f"{sanitize_filename_stem(book.title)}_pronunciation_prompt.txt"
+        return Response(
+            content=prompt_text.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.put("/api/books/{book_id}/pronunciations")
+    async def put_book_pronunciations(
+        book_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        library = _get_store(app)
+        if library.get_book(book_id) is None:
+            raise HTTPException(status_code=404, detail="Book not found")
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON") from exc
+
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="Pronunciation overrides must be a JSON object",
+            )
+
+        try:
+            saved = resolved_pronunciations.save_book_overrides(book_id, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "book_id": book_id,
+            "count": len(saved),
+            "overrides": saved,
+        }
 
     @app.get("/api/books/{book_id}/chapters/{chapter_index}/chunks/{seq}/audio")
     async def get_chunk_audio(

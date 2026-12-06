@@ -495,6 +495,7 @@ export class AudioPlayer {
 
     this._epoch += 1;
     const epoch = this._epoch;
+    this._abortInFlight();
     this.isPlaying = true;
     this._updateMediaSessionPlaybackState();
     this._emitState();
@@ -843,6 +844,52 @@ export class AudioPlayer {
         // Lookahead failures stay quiet; foreground playback handles visible errors.
         return;
       }
+    }
+  }
+
+  async _prefetchFromSeq(startSeq, epoch) {
+    const targets = [
+      startSeq,
+      ...getLookaheadPlayableSeqs(this.chunks, startSeq, LOOKAHEAD_COUNT),
+    ];
+    for (const seq of targets) {
+      if (epoch !== this._epoch) return;
+      try {
+        await this._fetchChunkUrl(seq, epoch);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        // Background prefetch failures stay quiet; foreground playback handles visible errors.
+        return;
+      }
+    }
+  }
+
+  /**
+   * Clear cached audio blobs (e.g. after updating pronunciation overrides)
+   * and re-synthesize or re-prefetch from the active chunk.
+   */
+  refreshAudio() {
+    const wasPlaying = this.isPlaying;
+    this._epoch += 1;
+    const epoch = this._epoch;
+    this._clearAllBuffers();
+
+    if (!this.bookId || this.activeSeq === null) {
+      this.isPlaying = false;
+      this.isBuffering = false;
+      this._updateMediaSessionPlaybackState();
+      this._emitState();
+      return;
+    }
+
+    if (wasPlaying) {
+      this.isBuffering = true;
+      this._emitState();
+      void this._playSeq(this.activeSeq, epoch);
+    } else {
+      this.isBuffering = false;
+      this._emitState();
+      void this._prefetchFromSeq(this.activeSeq, epoch);
     }
   }
 

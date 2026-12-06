@@ -197,6 +197,14 @@ class LibraryStore:
             row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             return _row_to_book(row) if row is not None else None
 
+    def get_latest_book(self) -> BookRecord | None:
+        """Fetch the most recently imported book record, or None if the library is empty."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM books ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            return _row_to_book(row) if row is not None else None
+
     def get_book_by_hash(self, file_hash: str) -> BookRecord | None:
         """Fetch a single book record by SHA-256 content hash, or None if missing."""
         with self._connection() as conn:
@@ -283,6 +291,33 @@ class LibraryStore:
             title=str(row["title"]),
             paragraphs=paragraphs,
         )
+
+    def get_chapters(self, book_id: str) -> list[ChapterRecord]:
+        """Load all chapters for a book in ascending chapter order."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT book_id, chapter_index, title, paragraphs_json
+                FROM chapters
+                WHERE book_id = ?
+                ORDER BY chapter_index ASC
+                """,
+                (book_id,),
+            ).fetchall()
+
+        chapters: list[ChapterRecord] = []
+        for row in rows:
+            raw_paragraphs = json.loads(str(row["paragraphs_json"]))
+            paragraphs = [Paragraph.from_dict(item) for item in raw_paragraphs]
+            chapters.append(
+                ChapterRecord(
+                    book_id=str(row["book_id"]),
+                    chapter_index=int(row["chapter_index"]),
+                    title=str(row["title"]),
+                    paragraphs=paragraphs,
+                )
+            )
+        return chapters
 
     def get_reading_state(self, book_id: str) -> ReadingState | None:
         """Fetch saved reading position and audio preferences for a book."""

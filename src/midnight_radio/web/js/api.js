@@ -193,3 +193,66 @@ export async function fetchChunkAudioBlob(bookId, chapterIndex, seq, params, sig
   }
   return response.blob();
 }
+
+function extractDownloadFilename(response, fallback = "pronunciation_prompt.txt") {
+  const disposition = response.headers.get("content-disposition") || "";
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (utf8Match) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // Fall through to quoted filename match.
+    }
+  }
+  const plainMatch = /filename="?([^";]+)"?/i.exec(disposition);
+  if (plainMatch && plainMatch[1].trim()) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+}
+
+/**
+ * Scan the book and download a plain-text OOV + proper-noun pronunciation prompt.
+ * @param {string} bookId
+ * @param {{ oovLimit?: number, capLimit?: number, voice?: string }} [options]
+ * @returns {Promise<{ blob: Blob, filename: string }>}
+ */
+export async function downloadPronunciationPrompt(
+  bookId,
+  { oovLimit, capLimit, voice } = {},
+) {
+  const query = new URLSearchParams();
+  if (oovLimit !== undefined && oovLimit !== null) {
+    query.set("oov_limit", String(oovLimit));
+  }
+  if (capLimit !== undefined && capLimit !== null) {
+    query.set("cap_limit", String(capLimit));
+  }
+  if (voice) {
+    query.set("voice", voice);
+  }
+  const qs = query.toString();
+  const path = `/api/books/${encodeURIComponent(bookId)}/pronunciation-prompt`;
+  const response = await fetch(qs ? `${path}?${qs}` : path, {
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorDetail(response));
+  }
+  const blob = await response.blob();
+  const filename = extractDownloadFilename(response, "pronunciation_prompt.txt");
+  return { blob, filename };
+}
+
+/**
+ * Save per-book pronunciation overrides as JSON.
+ * @param {string} bookId
+ * @param {Record<string, string>} overrides
+ */
+export function uploadBookPronunciations(bookId, overrides) {
+  return requestJson(`/api/books/${encodeURIComponent(bookId)}/pronunciations`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(overrides),
+  });
+}

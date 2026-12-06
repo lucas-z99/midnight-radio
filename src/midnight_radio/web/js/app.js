@@ -1,5 +1,6 @@
 import {
   deleteBook,
+  downloadPronunciationPrompt,
   fetchBookDetail,
   fetchBooks,
   fetchChapterChunks,
@@ -9,6 +10,7 @@ import {
   saveProgress,
   startModelDownload,
   uploadBook,
+  uploadBookPronunciations,
 } from "./api.js";
 import {
   AudioPlayer,
@@ -46,6 +48,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     libraryToggleBtn: document.getElementById("library-toggle-btn"),
     libraryCloseBtn: document.getElementById("library-close-btn"),
+    toolsMenuBtn: document.getElementById("tools-menu-btn"),
+    toolsMenu: document.getElementById("tools-menu"),
+    downloadPromptBtn: document.getElementById("download-prompt-btn"),
+    importPronunciationsBtn: document.getElementById("import-pronunciations-btn"),
+    pronunciationsFileInput: document.getElementById("pronunciations-file-input"),
     overlayBackdrop: document.getElementById("overlay-backdrop"),
     epubDropzone: document.getElementById("epub-dropzone"),
     epubFileInput: document.getElementById("epub-file-input"),
@@ -104,6 +111,9 @@ document.addEventListener("DOMContentLoaded", () => {
     tocCollapsedDesktop: false,
     tocDrawerOpenMobile: false,
     sleepMenuOpen: false,
+    toolsMenuOpen: false,
+    isDownloadingPrompt: false,
+    isImportingPronunciations: false,
     confirmDeleteBookId: null,
     healthPollTimer: null,
     progressSaveTimer: null,
@@ -120,7 +130,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function hasOpenOverlay() {
-    if (state.sleepMenuOpen) return true;
+    if (state.sleepMenuOpen || state.toolsMenuOpen) return true;
     if (state.mode === "reader" && state.libraryDrawerOpen) return true;
     if (state.mode === "reader" && isMobileViewport() && state.tocDrawerOpenMobile) return true;
     return false;
@@ -146,10 +156,16 @@ document.addEventListener("DOMContentLoaded", () => {
     els.overlayBackdrop.hidden = !showBackdrop;
     els.sleepMenu.hidden = !state.sleepMenuOpen;
     els.sleepBtn.setAttribute("aria-expanded", String(state.sleepMenuOpen));
+
+    const showToolsMenu = inReader && state.toolsMenuOpen;
+    els.toolsMenu.hidden = !showToolsMenu;
+    els.toolsMenuBtn.setAttribute("aria-expanded", String(showToolsMenu));
+    els.toolsMenuBtn.classList.toggle("is-active", showToolsMenu);
   }
 
   function closeAllOverlays() {
     state.sleepMenuOpen = false;
+    state.toolsMenuOpen = false;
     state.libraryDrawerOpen = false;
     state.tocDrawerOpenMobile = false;
     syncOverlayUI();
@@ -796,6 +812,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.libraryDrawerOpen = false;
       state.tocDrawerOpenMobile = false;
       state.sleepMenuOpen = false;
+      state.toolsMenuOpen = false;
       state.confirmDeleteBookId = null;
 
       if (updateHash) {
@@ -883,6 +900,79 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  async function handleDownloadPronunciationPrompt() {
+    if (!state.currentBook || state.isDownloadingPrompt) return;
+    const bookId = state.currentBook.id;
+    state.isDownloadingPrompt = true;
+    els.downloadPromptBtn.disabled = true;
+    showToast("Scanning book for OOV & proper nouns…", { durationMs: 2200 });
+
+    try {
+      const { blob, filename } = await downloadPronunciationPrompt(bookId, {
+        voice: player.voice,
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.hidden = true;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 1000);
+      showToast(`Downloaded ${filename}`);
+    } catch (err) {
+      showToast(
+        err?.detail || err?.message || "Failed to generate pronunciation prompt.",
+        { isError: true },
+      );
+    } finally {
+      state.isDownloadingPrompt = false;
+      els.downloadPromptBtn.disabled = false;
+    }
+  }
+
+  async function handleImportPronunciationsFile(fileList) {
+    const file = fileList?.[0];
+    els.pronunciationsFileInput.value = "";
+    if (!file || !state.currentBook || state.isImportingPronunciations) return;
+
+    const bookId = state.currentBook.id;
+    state.isImportingPronunciations = true;
+    els.importPronunciationsBtn.disabled = true;
+
+    try {
+      const rawText = await file.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new Error("Selected file is not valid JSON.");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Pronunciation file must contain a JSON object.");
+      }
+
+      const result = await uploadBookPronunciations(bookId, parsed);
+      if (state.currentBook?.id === bookId) {
+        player.refreshAudio();
+      }
+      const count = Number(result?.count ?? 0);
+      const word = count === 1 ? "override" : "overrides";
+      showToast(`Applied ${count} pronunciation ${word}.`);
+    } catch (err) {
+      showToast(
+        err?.detail || err?.message || "Failed to import pronunciation overrides.",
+        { isError: true },
+      );
+    } finally {
+      state.isImportingPronunciations = false;
+      els.importPronunciationsBtn.disabled = false;
+    }
+  }
+
   function bindUIEvents() {
     els.brandHomeBtn.addEventListener("click", (e) => {
       blurPointerButton(e);
@@ -897,6 +987,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.libraryDrawerOpen = !state.libraryDrawerOpen;
       state.tocDrawerOpenMobile = false;
       state.sleepMenuOpen = false;
+      state.toolsMenuOpen = false;
       syncOverlayUI();
     });
 
@@ -904,6 +995,36 @@ document.addEventListener("DOMContentLoaded", () => {
       blurPointerButton(e);
       state.libraryDrawerOpen = false;
       syncOverlayUI();
+    });
+
+    els.toolsMenuBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      e.stopPropagation();
+      if (state.mode !== "reader") return;
+      state.toolsMenuOpen = !state.toolsMenuOpen;
+      state.sleepMenuOpen = false;
+      state.libraryDrawerOpen = false;
+      state.tocDrawerOpenMobile = false;
+      syncOverlayUI();
+    });
+
+    els.downloadPromptBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+      void handleDownloadPronunciationPrompt();
+    });
+
+    els.importPronunciationsBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+      if (!state.currentBook || state.isImportingPronunciations) return;
+      els.pronunciationsFileInput.click();
+    });
+
+    els.pronunciationsFileInput.addEventListener("change", (e) => {
+      void handleImportPronunciationsFile(e.target.files);
     });
 
     els.tocToggleBtn.addEventListener("click", (e) => {
@@ -915,6 +1036,7 @@ document.addEventListener("DOMContentLoaded", () => {
         state.tocCollapsedDesktop = !state.tocCollapsedDesktop;
       }
       state.sleepMenuOpen = false;
+      state.toolsMenuOpen = false;
       syncOverlayUI();
     });
 
@@ -1006,6 +1128,7 @@ document.addEventListener("DOMContentLoaded", () => {
       blurPointerButton(e);
       e.stopPropagation();
       state.sleepMenuOpen = !state.sleepMenuOpen;
+      state.toolsMenuOpen = false;
       syncOverlayUI();
     });
     for (const option of els.sleepOptions) {
@@ -1025,14 +1148,27 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
     document.addEventListener("click", (e) => {
-      if (!state.sleepMenuOpen) return;
       const target = e.target;
+      let changed = false;
       if (
+        state.sleepMenuOpen &&
         target instanceof Node &&
         !els.sleepMenu.contains(target) &&
         !els.sleepBtn.contains(target)
       ) {
         state.sleepMenuOpen = false;
+        changed = true;
+      }
+      if (
+        state.toolsMenuOpen &&
+        target instanceof Node &&
+        !els.toolsMenu.contains(target) &&
+        !els.toolsMenuBtn.contains(target)
+      ) {
+        state.toolsMenuOpen = false;
+        changed = true;
+      }
+      if (changed) {
         syncOverlayUI();
       }
     });

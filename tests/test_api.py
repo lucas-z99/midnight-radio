@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import wave
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ from ebooklib import epub
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from midnight_radio.chunker import MISAKI_ENGLISH_PHONEME_SYMBOLS, LexiconLookup
 from midnight_radio.config import AppConfig
 from midnight_radio.main import create_app
 from midnight_radio.tts import (
@@ -110,11 +112,17 @@ def _make_test_app(
     *,
     ready: bool = True,
     static_dir: Path | None = None,
+    lexicon_lookup_factory: Callable[[bool], LexiconLookup] | None = None,
 ) -> tuple[TestClient, FakeTTSEngine, AppConfig]:
     cfg = AppConfig(data_dir=tmp_path / "data")
     engine = FakeTTSEngine(ready=ready)
     resolved_static = static_dir or (tmp_path / "empty_web")
-    app = create_app(cfg, engine=engine, static_dir=resolved_static)
+    app = create_app(
+        cfg,
+        engine=engine,
+        lexicon_lookup_factory=lexicon_lookup_factory,
+        static_dir=resolved_static,
+    )
     return TestClient(app), engine, cfg
 
 
@@ -155,6 +163,13 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
         assert "text/html" in root_resp.headers["content-type"]
         assert "/static/styles.css" in root_resp.text
         assert "/static/js/app.js" in root_resp.text
+        for element_id in (
+            'id="tools-menu-btn"',
+            'id="tools-menu"',
+            'id="download-prompt-btn"',
+            'id="import-pronunciations-btn"',
+        ):
+            assert element_id in root_resp.text
 
         css_resp = client.get("/static/styles.css")
         assert css_resp.status_code == 200
@@ -607,5 +622,174 @@ def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
             params={"voice": "xx_missing:0.5+af_heart:0.5", "speed": 1.0},
         )
         assert unknown_blend.status_code == 400
+
+    assert list(tmp_path.rglob("*.wav")) == []
+
+
+def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> None:
+    factory_calls: list[bool] = []
+    us_lex = {
+        "crime": "kɹˈIm",
+        "punishment": "pˈʌnɪʃmənt",
+        "one": "wˈʌn",
+        "in": "ɪn",
+        "met": "mˈɛt",
+        "ivan": "ˈIvən",
+        "moscow": "mˈɑskˌW",
+        "never": "nˈɛvəɹ",
+        "trust": "tɹˈʌst",
+        "mr": "mˈɪstəɹ",
+        "monday": "mˈʌndˌA",
+        "on": "ˈɑn",
+        "spoke": "spˈOk",
+    }
+    uk_lex = {**us_lex, "ivan": "ˈIvən-uk", "moscow": "mˈɒskəʊ"}
+
+    def _fake_factory(british: bool) -> LexiconLookup:
+        factory_calls.append(british)
+        table = uk_lex if british else us_lex
+        return lambda word: table.get(word.lower())
+
+    client, engine, cfg = _make_test_app(
+        tmp_path,
+        ready=True,
+        lexicon_lookup_factory=_fake_factory,
+    )
+    # Lexicon factory stays lazy until a prompt scan endpoint is requested
+    assert factory_calls == []
+
+    book = epub.EpubBook()
+    book.set_identifier("id-prompt-api")
+    book.set_title("Crime & Punishment: Vol. 1")
+    book.set_language("en")
+    book.add_author("Fyodor Dostoevsky")
+    ch0 = epub.EpubHtml(title="One", file_name="ch0.xhtml", lang="en")
+    ch0.content = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h1>One</h1>"
+        "<p>In Moscow, Ivan met Raskolnikov and Raskolnikov spoke. "
+        'Ivan laughed on Monday with Mr. Ivan. "Never trust Kopeck\'s cousin."</p>'
+        "</body>"
+        "</html>"
+    )
+    book.add_item(ch0)
+    book.add_item(epub.EpubNcx())
+    book.spine = [ch0]
+    buf = io.BytesIO()
+    epub.write_epub(buf, book, options={"raise_exceptions": True})
+
+    with client:
+        assert client.get("/api/books/missing-id/pronunciation-prompt").status_code == 404
+
+        book_id = client.post(
+            "/api/books",
+            files={"file": ("crime.epub", buf.getvalue(), "application/epub+zip")},
+        ).json()["book"]["id"]
+
+        prompt_resp = client.get(f"/api/books/{book_id}/pronunciation-prompt")
+        assert prompt_resp.status_code == 200
+        assert prompt_resp.headers["content-type"].startswith("text/plain; charset=utf-8")
+        assert prompt_resp.headers["cache-control"] == "no-store"
+        assert (
+            prompt_resp.headers["content-disposition"]
+            == 'attachment; filename="Crime_Punishment_Vol._1_pronunciation_prompt.txt"'
+        )
+        assert factory_calls == [False]
+
+        body = prompt_resp.text
+        assert "Book: Crime & Punishment: Vol. 1" in body
+        assert "Author: Fyodor Dostoevsky" in body
+        assert f"Target override file: data/pronunciations/{book_id}.json" in body
+        assert MISAKI_ENGLISH_PHONEME_SYMBOLS in body
+        assert "Raskolnikov" in body
+        assert "Kopeck" in body
+        assert "Ivan" in body
+        assert "ˈIvən" in body
+        assert "Moscow" in body
+        assert "Monday" not in body
+        assert "Never" not in body
+
+        # Query overrides (oov_limit, cap_limit, British voice) and validation
+        uk_resp = client.get(
+            f"/api/books/{book_id}/pronunciation-prompt",
+            params={"oov_limit": 1, "cap_limit": 1, "voice": "bf_emma"},
+        )
+        assert uk_resp.status_code == 200
+        assert "Accent: en-gb" in uk_resp.text
+        assert "ˈIvən-uk" in uk_resp.text
+        assert "Kopeck" not in uk_resp.text
+        assert "Moscow" not in uk_resp.text
+        assert factory_calls == [False, True]
+
+        assert (
+            client.get(
+                f"/api/books/{book_id}/pronunciation-prompt",
+                params={"oov_limit": 0},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                f"/api/books/{book_id}/pronunciation-prompt",
+                params={"cap_limit": -1},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                f"/api/books/{book_id}/pronunciation-prompt",
+                params={"voice": "zz_unknown"},
+            ).status_code
+            == 400
+        )
+
+        # Upload pronunciation overrides JSON and confirm audio immediately uses them
+        assert (
+            client.put(
+                "/api/books/missing-id/pronunciations",
+                json={"Raskolnikov": "[Raskolnikov](/ɹʌskˈɔlnɪkɔf/)"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.put(
+                f"/api/books/{book_id}/pronunciations",
+                content=b"{bad json",
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/books/{book_id}/pronunciations",
+                json=["not", "an", "object"],
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/books/{book_id}/pronunciations",
+                json={"Raskolnikov": 42},
+            ).status_code
+            == 400
+        )
+
+        put_resp = client.put(
+            f"/api/books/{book_id}/pronunciations",
+            json={
+                "Raskolnikov": "[Raskolnikov](/ɹʌskˈɔlnɪkɔf/)",
+                "Ivan": "[Ivan](/ɪvˈɑn/)",
+            },
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json()["count"] == 2
+        assert (cfg.pronunciations_dir / f"{book_id}.json").is_file()
+
+        audio_resp = client.get(f"/api/books/{book_id}/chapters/0/chunks/1/audio")
+        assert audio_resp.status_code == 200
+        sent_text = engine.calls[-1][0]
+        assert "[Raskolnikov](/ɹʌskˈɔlnɪkɔf/)" in sent_text
+        assert "[Ivan](/ɪvˈɑn/)" in sent_text
 
     assert list(tmp_path.rglob("*.wav")) == []

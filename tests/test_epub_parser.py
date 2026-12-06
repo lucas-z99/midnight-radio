@@ -11,6 +11,7 @@ from ebooklib import epub
 
 from midnight_radio.models import Paragraph
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
+from midnight_radio.parsers.epub import reflow_paragraphs
 
 
 def _write_raw_epub(
@@ -537,4 +538,172 @@ def test_strip_bare_inline_footnote_links_without_touching_prose(tmp_path: Path)
         ("p", "Split here continues cleanly."),
         ("p", "Keep prose 1984 and See note 1 and 1 and 42 intact."),
         ("li", "1"),
+    ]
+
+
+def test_promotes_styled_chapter_subtitles_and_keeps_mid_sentence_reflow(tmp_path: Path) -> None:
+    epub_path = tmp_path / "subtitles.epub"
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Subtitle Promotion</dc:title>
+    <dc:identifier id="uid">id-subtitles</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+  </spine>
+</package>"""
+    ch1 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<p><b>BOOK I: A NICE LITTLE FAMILY</b></p>"
+        "<p><em>The Awakening</em></p>"
+        "<p>Opening body paragraph.</p>"
+        "</body></html>"
+    )
+    ch2 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        '<h2><span><a href="toc.xhtml"><b>Chapter 2</b></a></span></h2>'
+        "<p>&#160;</p>"
+        '<p><span class="subtitle-wrap"><i><b>The First Son Sent Packing</b></i></span></p>'
+        "<p>&#160;</p>"
+        "<p>Of course, one can imagine; he knew Proudhon</p>"
+        "<p>and Bakunin personally; he recalled the February revolution in</p>"
+        "<p>Paris in forty-eight.</p>"
+        "</body></html>"
+    )
+    _write_raw_epub(epub_path, opf_xml=opf, files={"ch1.xhtml": ch1, "ch2.xhtml": ch2})
+
+    parsed = EpubParser().parse(epub_path)
+    assert len(parsed.chapters) == 2
+
+    assert [(p.kind, p.text) for p in parsed.chapters[0].paragraphs] == [
+        ("h2", "BOOK I: A NICE LITTLE FAMILY"),
+        ("h3", "The Awakening"),
+        ("p", "Opening body paragraph."),
+    ]
+    assert [(p.kind, p.text) for p in parsed.chapters[1].paragraphs] == [
+        ("h2", "Chapter 2"),
+        ("h3", "The First Son Sent Packing"),
+        (
+            "p",
+            "Of course, one can imagine; he knew Proudhon and Bakunin personally; "
+            "he recalled the February revolution in Paris in forty-eight.",
+        ),
+    ]
+
+
+def test_promotes_classed_and_mid_chapter_italic_subtitles_with_guards(tmp_path: Path) -> None:
+    epub_path = tmp_path / "subtitle_guards.epub"
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Subtitle Guards</dc:title>
+    <dc:identifier id="uid">id-sub-guards</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+  </spine>
+</package>"""
+    long_bold = "A " + " ".join(["VeryLongTitleWord"] * 12)
+    ch1 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        "<body>"
+        '<p class="subtitle">Part One Prelude</p>'
+        '<p class="chapter-subheading">The Opening Scene</p>'
+        '<p epub:type="subtitle">Arrival at Dawn</p>'
+        "<p><i>Verily, verily, except a grain fall and die,</i></p>"
+        "<p><i>it abideth alone.</i></p>"
+        "</body></html>"
+    )
+    ch2 = (
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        "<body>"
+        "<h2>Chapter 3</h2>"
+        "<p>First body paragraph.</p>"
+        "<p><i>(b) Of Holy Scripture in the Life of Father Zosima</i></p>"
+        "<p>Section prose before the italic passage.</p>"
+        "<p><i>He walked slowly toward the river and</i></p>"
+        "<p><i>looked down at the dark water.</i></p>"
+        "<p><i>Your slave and enemy, D. Karamazov.</i></p>"
+        "<p><b>Why Is Such a Man Alive!</b></p>"
+        "<p><i>The Brothers Karamazov</i> is a joyful book</p>"
+        "<p>starts with lowercase continuation.</p>"
+        f"<p><b>{long_bold}</b></p>"
+        "<p><b>* * *</b></p>"
+        "<blockquote><p><i>Quoted Subtitle</i></p></blockquote>"
+        "</body></html>"
+    )
+    _write_raw_epub(epub_path, opf_xml=opf, files={"ch1.xhtml": ch1, "ch2.xhtml": ch2})
+
+    parsed = EpubParser().parse(epub_path)
+    assert [(p.kind, p.text) for p in parsed.chapters[0].paragraphs] == [
+        ("h2", "Part One Prelude"),
+        ("h3", "The Opening Scene"),
+        ("h3", "Arrival at Dawn"),
+        ("p", "Verily, verily, except a grain fall and die, it abideth alone."),
+    ]
+    assert [(p.kind, p.text) for p in parsed.chapters[1].paragraphs] == [
+        ("h2", "Chapter 3"),
+        ("p", "First body paragraph."),
+        ("h3", "(b) Of Holy Scripture in the Life of Father Zosima"),
+        ("p", "Section prose before the italic passage."),
+        ("p", "He walked slowly toward the river and looked down at the dark water."),
+        ("p", "Your slave and enemy, D. Karamazov."),
+        ("p", "Why Is Such a Man Alive!"),
+        ("p", "The Brothers Karamazov is a joyful book starts with lowercase continuation."),
+        ("p", long_bold),
+        ("p", "* * *"),
+        ("blockquote", "Quoted Subtitle"),
+    ]
+
+
+def test_reflow_paragraphs_preserves_title_case_subtitles_and_merges_pdf_breaks() -> None:
+    paragraphs = [
+        Paragraph(index=0, kind="p", text="The First Son Sent Packing"),
+        Paragraph(index=1, kind="p", text="Of course, one can imagine what sort of father."),
+        Paragraph(index=2, kind="p", text="A Lady of Little Faith"),
+        Paragraph(index=3, kind="p", text="“The visiting lady looked around.”"),
+        Paragraph(index=4, kind="p", text="PART II: THE AWAKENING"),
+        Paragraph(index=5, kind="p", text="Morning came early."),
+        Paragraph(index=6, kind="p", text="both in Russia and abroad; he knew Proudhon"),
+        Paragraph(index=7, kind="p", text="and Bakunin personally."),
+        Paragraph(index=8, kind="p", text="the three days of the February revolution in"),
+        Paragraph(index=9, kind="p", text="Paris in forty-eight."),
+        Paragraph(index=10, kind="p", text="The three days of the February revolution in"),
+        Paragraph(index=11, kind="p", text="Paris in forty-eight."),
+        Paragraph(index=12, kind="p", text="He met his old friend"),
+        Paragraph(index=13, kind="p", text="Ivan at the monastery."),
+        Paragraph(index=14, kind="p", text="First Sentence. Second Fragment"),
+        Paragraph(index=15, kind="p", text="Continues here."),
+        Paragraph(index=16, kind="p", text="In Moscow,"),
+        Paragraph(index=17, kind="p", text="Ivan waited."),
+    ]
+
+    reflowed = reflow_paragraphs(paragraphs)
+    assert [p.index for p in reflowed] == list(range(len(reflowed)))
+    assert [(p.kind, p.text) for p in reflowed] == [
+        ("p", "The First Son Sent Packing"),
+        ("p", "Of course, one can imagine what sort of father."),
+        ("p", "A Lady of Little Faith"),
+        ("p", "“The visiting lady looked around.”"),
+        ("p", "PART II: THE AWAKENING"),
+        ("p", "Morning came early."),
+        ("p", "both in Russia and abroad; he knew Proudhon and Bakunin personally."),
+        ("p", "the three days of the February revolution in Paris in forty-eight."),
+        ("p", "The three days of the February revolution in Paris in forty-eight."),
+        ("p", "He met his old friend Ivan at the monastery."),
+        ("p", "First Sentence. Second Fragment Continues here."),
+        ("p", "In Moscow, Ivan waited."),
     ]
