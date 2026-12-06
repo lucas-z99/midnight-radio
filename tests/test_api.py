@@ -140,6 +140,28 @@ def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
         assert "color: #eee" in css_resp.text
 
 
+def test_default_web_ui_assets_served(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    app = create_app(cfg, engine=FakeTTSEngine(ready=True))
+    with TestClient(app) as client:
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "text/html" in root_resp.headers["content-type"]
+        assert "/static/styles.css" in root_resp.text
+        assert "/static/js/app.js" in root_resp.text
+
+        css_resp = client.get("/static/styles.css")
+        assert css_resp.status_code == 200
+        assert "text/css" in css_resp.headers["content-type"]
+        assert css_resp.text.strip()
+
+        for module_name in ("api.js", "player.js", "reader.js", "app.js"):
+            js_resp = client.get(f"/static/js/{module_name}")
+            assert js_resp.status_code == 200
+            assert "javascript" in js_resp.headers["content-type"]
+            assert js_resp.text.strip()
+
+
 def test_health_voices_and_model_download_lifecycle(tmp_path: Path) -> None:
     client, engine, _cfg = _make_test_app(tmp_path, ready=False)
     with client:

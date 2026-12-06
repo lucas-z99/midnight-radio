@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Midnight Radio — EPUB TTS Reader</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e1015'/%3E%3Cpath d='M19.5 6.5a9.5 9.5 0 1 0 6 16.8A8 8 0 0 1 16 11.5c0-1.9.6-3.6 1.7-5h1.8z' fill='%23e0a458'/%3E%3Ccircle cx='23' cy='9' r='1.7' fill='%23e0a458'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="module" src="/static/js/app.js"></script>
+</head>
+<body data-mode="library">
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="header-left">
+        <button
+          id="toc-toggle-btn"
+          class="icon-btn reader-only"
+          type="button"
+          aria-label="Toggle chapter list"
+          aria-expanded="true"
+          title="Toggle chapters"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="16" y2="12" />
+            <line x1="4" y1="18" x2="12" y2="18" />
+          </svg>
+        </button>
+
+        <button
+          id="brand-home-btn"
+          class="brand-btn"
+          type="button"
+          title="Back to Library"
+        >
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </span>
+          <span class="brand-name">Midnight Radio</span>
+        </button>
+      </div>
+
+      <div id="header-book-meta" class="header-meta reader-only">
+        <span id="header-book-title" class="header-book-title"></span>
+        <span class="header-sep" aria-hidden="true">/</span>
+        <span id="header-chapter-title" class="header-chapter-title"></span>
+      </div>
+
+      <div class="header-right">
+        <button
+          id="library-toggle-btn"
+          class="btn btn-secondary"
+          type="button"
+          aria-expanded="false"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+          <span>Library</span>
+        </button>
+      </div>
+    </header>
+
+    <section
+      id="model-banner"
+      class="model-banner"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      <div class="model-banner-body">
+        <span id="model-banner-spinner" class="spinner" aria-hidden="true" hidden></span>
+        <div class="model-banner-copy">
+          <strong id="model-banner-title">Kokoro voice model weights are not downloaded yet.</strong>
+          <span id="model-banner-text">
+            Download the local ONNX voice model (~300 MB) to enable offline speech playback.
+          </span>
+          <span id="model-banner-error" class="model-banner-error" hidden></span>
+        </div>
+      </div>
+      <div class="model-banner-actions">
+        <button id="model-download-btn" class="btn btn-primary" type="button">
+          Download Model
+        </button>
+      </div>
+    </section>
+
+    <div id="overlay-backdrop" class="overlay-backdrop" hidden></div>
+
+    <aside
+      id="library-shell"
+      class="library-shell"
+      aria-label="Book library"
+    >
+      <div class="library-inner">
+        <div class="library-header">
+          <div>
+            <h1 class="library-title">Your Library</h1>
+            <p class="library-subtitle">
+              Import local EPUB books for calm, offline late-night listening.
+            </p>
+          </div>
+          <button
+            id="library-close-btn"
+            class="icon-btn reader-only"
+            type="button"
+            aria-label="Close library drawer"
+            title="Close (Esc)"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <div
+          id="epub-dropzone"
+          class="epub-dropzone"
+          role="button"
+          tabindex="0"
+          aria-label="Import EPUB file. Click or drag and drop an .epub file."
+        >
+          <input
+            id="epub-file-input"
+            class="sr-only"
+            type="file"
+            accept=".epub,application/epub+zip"
+            multiple
+          />
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+          </div>
+          <div class="dropzone-copy">
+            <strong>Drop an <code>.epub</code> here</strong> or <span class="dropzone-link">browse files</span>
+          </div>
+          <div id="upload-status" class="upload-status" aria-live="polite"></div>
+        </div>
+
+        <div class="library-list-header">
+          <h2 class="library-section-title">Books</h2>
+          <span id="library-count" class="library-count">0 books</span>
+        </div>
+
+        <div id="library-empty" class="library-empty" hidden>
+          No books imported yet. Add an EPUB above to start listening.
+        </div>
+
+        <ul id="book-list" class="book-list"></ul>
+      </div>
+    </aside>
+
+    <div id="reader-workspace" class="reader-workspace" hidden>
+      <aside id="toc-sidebar" class="toc-sidebar" aria-label="Table of contents">
+        <div class="toc-header">
+          <span class="toc-heading">Chapters</span>
+          <button
+            id="toc-close-btn"
+            class="icon-btn toc-mobile-close"
+            type="button"
+            aria-label="Close chapters"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <nav id="toc-list" class="toc-list" aria-label="Chapter list"></nav>
+      </aside>
+
+      <main id="reader-main" class="reader-main">
+        <div id="reader-scroller" class="reader-scroller" tabindex="-1">
+          <article id="reader-content" class="reader-content" aria-live="off"></article>
+        </div>
+
+        <button
+          id="jump-to-playing-btn"
+          class="jump-to-playing-btn"
+          type="button"
+          hidden
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <polygon points="10 8 16 12 10 16 10 8" fill="currentColor" stroke="none" />
+          </svg>
+          <span>Jump to playing</span>
+        </button>
+      </main>
+    </div>
+
+    <footer id="player-bar" class="player-bar" hidden>
+      <div class="player-section player-transport">
+        <button
+          id="prev-chapter-btn"
+          class="icon-btn"
+          type="button"
+          aria-label="Previous chapter"
+          title="Previous chapter (Shift + Left)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="5" y1="5" x2="5" y2="19" />
+            <polyline points="12 18 6 12 12 6" />
+            <polyline points="19 18 13 12 19 6" />
+          </svg>
+        </button>
+
+        <button
+          id="prev-chunk-btn"
+          class="icon-btn"
+          type="button"
+          aria-label="Previous chunk"
+          title="Previous chunk (Left Arrow)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="19 20 9 12 19 4 19 20" />
+            <line x1="5" y1="19" x2="5" y2="5" />
+          </svg>
+        </button>
+
+        <button
+          id="play-pause-btn"
+          class="play-btn"
+          type="button"
+          aria-label="Play"
+          title="Play / Pause (Space)"
+        >
+          <svg id="icon-play" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="7 4 20 12 7 20 7 4" />
+          </svg>
+          <svg id="icon-pause" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden>
+            <rect x="6" y="4" width="4.5" height="16" rx="1" />
+            <rect x="13.5" y="4" width="4.5" height="16" rx="1" />
+          </svg>
+        </button>
+
+        <button
+          id="next-chunk-btn"
+          class="icon-btn"
+          type="button"
+          aria-label="Next chunk"
+          title="Next chunk (Right Arrow)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="5 4 15 12 5 20 5 4" />
+            <line x1="19" y1="5" x2="19" y2="19" />
+          </svg>
+        </button>
+
+        <button
+          id="next-chapter-btn"
+          class="icon-btn"
+          type="button"
+          aria-label="Next chapter"
+          title="Next chapter (Shift + Right)"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="5 6 11 12 5 18" />
+            <polyline points="12 6 18 12 12 18" />
+            <line x1="19" y1="5" x2="19" y2="19" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="player-section player-progress">
+        <span id="chunk-progress-label" class="chunk-progress-label">Chunk 0 / 0</span>
+        <span id="playback-spinner" class="spinner spinner-sm" aria-hidden="true" hidden></span>
+        <span id="playback-status-text" class="playback-status-text" aria-live="polite"></span>
+      </div>
+
+      <div class="player-section player-controls">
+        <label class="control-group" title="Voice">
+          <span class="control-label">Voice</span>
+          <select id="voice-select" class="control-select" aria-label="Voice"></select>
+        </label>
+
+        <div class="control-group speed-group" title="Speed ([ / ])">
+          <span class="control-label">Speed</span>
+          <button
+            id="speed-dec-btn"
+            class="step-btn"
+            type="button"
+            aria-label="Decrease playback speed"
+            title="Slower ([)"
+          >
+            &minus;
+          </button>
+          <select id="speed-select" class="control-select speed-select" aria-label="Playback speed">
+            <option value="0.75">0.75x</option>
+            <option value="0.9">0.9x</option>
+            <option value="1">1.0x</option>
+            <option value="1.15">1.15x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="1.75">1.75x</option>
+            <option value="2">2.0x</option>
+          </select>
+          <button
+            id="speed-inc-btn"
+            class="step-btn"
+            type="button"
+            aria-label="Increase playback speed"
+            title="Faster (])"
+          >
+            +
+          </button>
+        </div>
+
+        <div class="sleep-wrapper">
+          <button
+            id="sleep-btn"
+            class="btn btn-secondary sleep-btn"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            title="Sleep timer"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+            <span id="sleep-badge" class="sleep-badge">Sleep</span>
+          </button>
+
+          <div
+            id="sleep-menu"
+            class="sleep-menu"
+            role="menu"
+            aria-label="Sleep timer presets"
+            hidden
+          >
+            <button class="sleep-option is-active" type="button" role="menuitemradio" aria-checked="true" data-sleep-mode="off">Off</button>
+            <button class="sleep-option" type="button" role="menuitemradio" aria-checked="false" data-sleep-mode="timed" data-minutes="15">15 min</button>
+            <button class="sleep-option" type="button" role="menuitemradio" aria-checked="false" data-sleep-mode="timed" data-minutes="30">30 min</button>
+            <button class="sleep-option" type="button" role="menuitemradio" aria-checked="false" data-sleep-mode="timed" data-minutes="45">45 min</button>
+            <button class="sleep-option" type="button" role="menuitemradio" aria-checked="false" data-sleep-mode="timed" data-minutes="60">60 min</button>
+            <button class="sleep-option" type="button" role="menuitemradio" aria-checked="false" data-sleep-mode="end_of_chapter">End of chapter</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

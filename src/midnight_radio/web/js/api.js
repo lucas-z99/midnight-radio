@@ -1,0 +1,195 @@
+/**
+ * HTTP API client for Midnight Radio FastAPI endpoints.
+ */
+
+export class ApiError extends Error {
+  /**
+   * @param {number} status
+   * @param {string} detail
+   */
+  constructor(status, detail) {
+    super(detail || `Request failed (${status})`);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail || `Request failed (${status})`;
+  }
+}
+
+/**
+ * Parse JSON error detail safely from a failed HTTP response.
+ * @param {Response} response
+ * @returns {Promise<string>}
+ */
+export async function parseErrorDetail(response) {
+  const fallback = response.statusText || `HTTP ${response.status}`;
+  try {
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const data = await response.json();
+      if (data && typeof data.detail === "string" && data.detail.trim()) {
+        return data.detail.trim();
+      }
+      if (data && typeof data.error === "string" && data.error.trim()) {
+        return data.error.trim();
+      }
+    } else {
+      const text = (await response.text()).trim();
+      if (text) return text;
+    }
+  } catch {
+    // Ignore parse failures and fall back to status text.
+  }
+  return fallback;
+}
+
+/**
+ * Read optional positive integer chunker query overrides from location.search.
+ * Ensures chapter chunk fetching and chunk audio requests use the exact same config.
+ * @returns {{ target_chars?: number, max_chars?: number }}
+ */
+export function getChunkerOverrides() {
+  const params = new URLSearchParams(window.location.search);
+  const overrides = {};
+
+  const rawTarget = params.get("target_chars");
+  const rawMax = params.get("max_chars");
+  const target = rawTarget ? Number.parseInt(rawTarget, 10) : NaN;
+  const max = rawMax ? Number.parseInt(rawMax, 10) : NaN;
+
+  if (Number.isInteger(target) && target > 0) {
+    overrides.target_chars = target;
+  }
+  if (Number.isInteger(max) && max > 0) {
+    overrides.max_chars = max;
+  }
+  return overrides;
+}
+
+async function requestJson(url, options = {}) {
+  const response = await fetch(url, {
+    cache: "no-store",
+    ...options,
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorDetail(response));
+  }
+  if (response.status === 204) {
+    return null;
+  }
+  return response.json();
+}
+
+export function fetchHealth() {
+  return requestJson("/api/health");
+}
+
+export function startModelDownload() {
+  return requestJson("/api/models/download", { method: "POST" });
+}
+
+export function fetchVoices() {
+  return requestJson("/api/voices");
+}
+
+export function fetchBooks() {
+  return requestJson("/api/books");
+}
+
+/**
+ * Upload an .epub file to the library.
+ * @param {File} file
+ */
+export function uploadBook(file) {
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  return requestJson("/api/books", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function deleteBook(bookId) {
+  return requestJson(`/api/books/${encodeURIComponent(bookId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchBookDetail(bookId) {
+  return requestJson(`/api/books/${encodeURIComponent(bookId)}`);
+}
+
+/**
+ * Fetch dynamically chunked paragraphs for a chapter.
+ * @param {string} bookId
+ * @param {number} chapterIndex
+ * @param {{ target_chars?: number, max_chars?: number }} [overrides]
+ */
+export function fetchChapterChunks(bookId, chapterIndex, overrides = {}) {
+  const query = new URLSearchParams();
+  if (overrides.target_chars) {
+    query.set("target_chars", String(overrides.target_chars));
+  }
+  if (overrides.max_chars) {
+    query.set("max_chars", String(overrides.max_chars));
+  }
+  const qs = query.toString();
+  const path = `/api/books/${encodeURIComponent(bookId)}/chapters/${chapterIndex}`;
+  return requestJson(qs ? `${path}?${qs}` : path);
+}
+
+/**
+ * Persist reading progress and voice/speed preferences.
+ * @param {string} bookId
+ * @param {{ chapter_index: number, paragraph_index: number, char_offset: number, voice: string, speed: number }} payload
+ * @param {{ keepalive?: boolean }} [options]
+ */
+export function saveProgress(bookId, payload, { keepalive = false } = {}) {
+  return requestJson(`/api/books/${encodeURIComponent(bookId)}/progress`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive,
+  });
+}
+
+/**
+ * Build audio URL for a playable chunk.
+ * @param {string} bookId
+ * @param {number} chapterIndex
+ * @param {number} seq
+ * @param {{ voice: string, speed: number, target_chars?: number, max_chars?: number }} params
+ */
+export function buildChunkAudioUrl(bookId, chapterIndex, seq, params) {
+  const query = new URLSearchParams();
+  query.set("voice", params.voice);
+  query.set("speed", String(params.speed));
+  if (params.target_chars) {
+    query.set("target_chars", String(params.target_chars));
+  }
+  if (params.max_chars) {
+    query.set("max_chars", String(params.max_chars));
+  }
+  return `/api/books/${encodeURIComponent(bookId)}/chapters/${chapterIndex}/chunks/${seq}/audio?${query.toString()}`;
+}
+
+/**
+ * Fetch synthesized WAV audio for a chunk as a Blob.
+ * Throws ApiError (including status 503 when model is missing) or AbortError when cancelled.
+ * @param {string} bookId
+ * @param {number} chapterIndex
+ * @param {number} seq
+ * @param {{ voice: string, speed: number, target_chars?: number, max_chars?: number }} params
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Blob>}
+ */
+export async function fetchChunkAudioBlob(bookId, chapterIndex, seq, params, signal) {
+  const url = buildChunkAudioUrl(bookId, chapterIndex, seq, params);
+  const response = await fetch(url, {
+    signal,
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorDetail(response));
+  }
+  return response.blob();
+}
