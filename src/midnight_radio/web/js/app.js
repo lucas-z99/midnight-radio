@@ -1068,7 +1068,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const bookId = state.currentBook.id;
     state.isDownloadingPrompt = true;
     els.downloadPromptBtn.disabled = true;
-    showToast("Scanning book for OOV & proper nouns…", { durationMs: 2200 });
+    showToast("Scanning book for tricky words…", { durationMs: 2200 });
 
     try {
       const { blob, filename } = await downloadPronunciationPrompt(bookId, {
