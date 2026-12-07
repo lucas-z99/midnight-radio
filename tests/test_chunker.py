@@ -1315,3 +1315,36 @@ def test_bench_cli_oov_sqlite_latest_book_and_prompt_overwrite(
     assert bench_main(["--latest", "--book", book1.id, "--oov"]) == 2
     assert bench_main(["--book", "missing-id", "--oov"]) == 1
     assert bench_main(["--latest", "--db", str(tmp_path / "missing.db"), "--oov"]) == 1
+
+
+def test_normalize_for_tts_fast_paths_and_divider_handling() -> None:
+    plain = "Plain ASCII prose with numbers 123, commas, and a period."
+    assert normalize_for_tts(plain) == plain
+
+    assert normalize_for_tts("Wait--really -- yes...") == "Wait, really, yes..."
+    assert normalize_for_tts("One . . . two\t\n - three & four") == (
+        "One ... two, three and four"
+    )
+    assert normalize_for_tts("Hello , world ! ,") == "Hello, world!"
+    assert normalize_for_tts("Wait , . Yes , , no") == "Wait. Yes, no"
+    assert normalize_for_tts("', ; Wait") == "'Wait"
+
+    assert normalize_for_tts("Cafe\u0301\u200b \u201cquote\u201d") == 'Caf\u00e9 "quote"'
+    assert normalize_for_tts("A \u2022 B \u2014 10\u201220 and 30\u201340\u2026") == (
+        "A B, 10 to 20 and 30 to 40..."
+    )
+    assert normalize_for_tts("word \u2013 next") == "word, next"
+    assert normalize_for_tts("Chapter 1", kind="h1") == "Chapter 1."
+
+    chunks = chunk_chapter(
+        [
+            Paragraph(index=0, kind="p", text="* * *"),
+            Paragraph(index=1, kind="p", text="( & )"),
+            Paragraph(index=2, kind="p", text="Back to prose."),
+        ]
+    )
+    assert [(c.playable, c.tts_text) for c in chunks] == [
+        (False, ""),
+        (True, "( and )"),
+        (True, "Back to prose."),
+    ]

@@ -108,11 +108,12 @@ class LibraryStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
             yield conn
             conn.commit()
         except BaseException:
@@ -123,6 +124,7 @@ class LibraryStore:
 
     def _init_schema(self) -> None:
         with self._connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA_SQL)
             columns = {
                 str(row["name"])
@@ -289,7 +291,7 @@ class LibraryStore:
             return None
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT * FROM books WHERE LOWER(vault_stem) = LOWER(?) LIMIT 1",
+                "SELECT * FROM books WHERE vault_stem = ? COLLATE NOCASE LIMIT 1",
                 (cleaned,),
             ).fetchone()
             return _row_to_book(row) if row is not None else None

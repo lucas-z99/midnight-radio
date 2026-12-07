@@ -347,9 +347,12 @@ export class AudioPlayer {
     }
   }
 
-  _abortInFlight({ keepKey = null } = {}) {
+  _abortInFlight({ keepKey = null, epoch = this._epoch } = {}) {
     for (const [key, item] of Array.from(this._inFlight.entries())) {
-      if (key === keepKey) continue;
+      if (key === keepKey) {
+        item.epoch = epoch;
+        continue;
+      }
       this._inFlight.delete(key);
       item.controller.abort();
     }
@@ -591,7 +594,7 @@ export class AudioPlayer {
     const targetKey = this._makeCacheKey(resolvedSeq);
 
     // Cancel stale N+1/N+2 prefetches immediately on seek.
-    this._abortInFlight({ keepKey: autoplay ? targetKey : null });
+    this._abortInFlight({ keepKey: autoplay ? targetKey : null, epoch });
     this._detachAudio();
     this._pruneCacheWindow(resolvedSeq);
 
@@ -781,6 +784,7 @@ export class AudioPlayer {
 
     const existing = this._inFlight.get(key);
     if (existing) {
+      existing.epoch = epoch;
       return existing.promise;
     }
 
@@ -790,6 +794,7 @@ export class AudioPlayer {
       speed,
       ...this.chunkerOverrides,
     };
+    const item = { controller, promise: null, seq, epoch };
 
     const promise = (async () => {
       try {
@@ -800,12 +805,12 @@ export class AudioPlayer {
           requestParams,
           controller.signal,
         );
-        if (controller.signal.aborted || epoch !== this._epoch) {
+        if (controller.signal.aborted || item.epoch !== this._epoch) {
           const err = new DOMException("Aborted", "AbortError");
           throw err;
         }
         const url = URL.createObjectURL(blob);
-        if (epoch !== this._epoch || controller.signal.aborted) {
+        if (item.epoch !== this._epoch || controller.signal.aborted) {
           URL.revokeObjectURL(url);
           throw new DOMException("Aborted", "AbortError");
         }
@@ -819,7 +824,8 @@ export class AudioPlayer {
       }
     })();
 
-    this._inFlight.set(key, { controller, promise, seq });
+    item.promise = promise;
+    this._inFlight.set(key, item);
     return promise;
   }
 

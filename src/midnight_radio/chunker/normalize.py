@@ -35,7 +35,6 @@ _LEADING_DASH_RE = re.compile(r'^(\s*["\'(\[]?\s*)(?:[\u2014\u2015]+|--+)\s*')
 _EM_OR_MULTI_DASH_RE = re.compile(r"\s*(?:[\u2014\u2015]+|--+)\s*")
 _SPACED_HYPHEN_RE = re.compile(r"(?<!\d)\s+-\s+|\s+-\s+(?!\d)")
 _STANDALONE_AMP_RE = re.compile(r"(?<=\s)&(?=\s)")
-_WHITESPACE_RE = re.compile(r"\s+")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,;:!?])")
 _EXCLAIM_Q_COMMA_RE = re.compile(r"([!?])\s*,+")
 _COMMA_BEFORE_PUNCT_RE = re.compile(r",\s*([.!?;:])")
@@ -110,36 +109,62 @@ def normalize_for_tts(
     if not text:
         return ""
 
-    normalized = unicodedata.normalize("NFC", text)
-    normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
-    normalized = normalized.translate(_DOUBLE_QUOTE_TRANS)
-    normalized = _ORNAMENT_RE.sub(" ", normalized)
+    normalized = text
+    if not normalized.isascii():
+        normalized = unicodedata.normalize("NFC", normalized)
+        normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
+        normalized = normalized.translate(_DOUBLE_QUOTE_TRANS)
+        normalized = _ORNAMENT_RE.sub(" ", normalized)
 
-    normalized = normalized.replace("\u2026", "...")
-    normalized = _SPACED_ELLIPSIS_RE.sub("...", normalized)
-    normalized = _TRAILING_DOT_ELLIPSIS_RE.sub("...", normalized)
+        if "\u2026" in normalized:
+            normalized = normalized.replace("\u2026", "...")
+        if "\u2011" in normalized:
+            normalized = normalized.replace("\u2011", "-")
+        if "\u2012" in normalized:
+            normalized = _FIGURE_RANGE_RE.sub(" to ", normalized)
+            normalized = normalized.replace("\u2012", "-")
+        if "\u2013" in normalized:
+            normalized = _EN_RANGE_RE.sub(" to ", normalized)
+            normalized = _SPACED_EN_DASH_RE.sub(", ", normalized)
+            normalized = _TRAILING_EN_DASH_RE.sub(",", normalized)
+            normalized = normalized.replace("\u2013", "-")
 
-    normalized = normalized.replace("\u2011", "-")
-    normalized = _FIGURE_RANGE_RE.sub(" to ", normalized)
-    normalized = normalized.replace("\u2012", "-")
-    normalized = _EN_RANGE_RE.sub(" to ", normalized)
-    normalized = _SPACED_EN_DASH_RE.sub(", ", normalized)
-    normalized = _TRAILING_EN_DASH_RE.sub(",", normalized)
-    normalized = normalized.replace("\u2013", "-")
+    if normalized.count(".") >= 3:
+        normalized = _SPACED_ELLIPSIS_RE.sub("...", normalized)
+        if "..." in normalized:
+            normalized = _TRAILING_DOT_ELLIPSIS_RE.sub("...", normalized)
 
-    normalized = _LEADING_DASH_RE.sub(r"\1", normalized)
-    normalized = _EM_OR_MULTI_DASH_RE.sub(_replace_em_dash, normalized)
-    normalized = _SPACED_HYPHEN_RE.sub(", ", normalized)
+    if "--" in normalized or "\u2014" in normalized or "\u2015" in normalized:
+        normalized = _LEADING_DASH_RE.sub(r"\1", normalized)
+        normalized = _EM_OR_MULTI_DASH_RE.sub(_replace_em_dash, normalized)
 
-    normalized = _STANDALONE_AMP_RE.sub("and", normalized)
+    if "-" in normalized:
+        normalized = _SPACED_HYPHEN_RE.sub(", ", normalized)
 
-    normalized = _WHITESPACE_RE.sub(" ", normalized).strip()
-    normalized = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", normalized)
-    normalized = _EXCLAIM_Q_COMMA_RE.sub(r"\1", normalized)
-    normalized = _COMMA_BEFORE_PUNCT_RE.sub(r"\1", normalized)
-    normalized = _MULTI_COMMA_RE.sub(",", normalized)
-    normalized = _LEADING_STRAY_PUNCT_RE.sub(r"\1", normalized)
-    normalized = _WHITESPACE_RE.sub(" ", normalized).strip()
+    if "&" in normalized:
+        normalized = _STANDALONE_AMP_RE.sub("and", normalized)
+
+    normalized = " ".join(normalized.split())
+
+    if (
+        " ," in normalized
+        or " ;" in normalized
+        or " :" in normalized
+        or " !" in normalized
+        or " ?" in normalized
+    ):
+        normalized = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", normalized)
+
+    if "," in normalized:
+        if "!" in normalized or "?" in normalized:
+            normalized = _EXCLAIM_Q_COMMA_RE.sub(r"\1", normalized)
+        normalized = _COMMA_BEFORE_PUNCT_RE.sub(r"\1", normalized)
+        normalized = _MULTI_COMMA_RE.sub(",", normalized)
+
+    if normalized and normalized[0] in "'\"([,;:":
+        cleaned_leading = _LEADING_STRAY_PUNCT_RE.sub(r"\1", normalized)
+        if cleaned_leading != normalized:
+            normalized = " ".join(cleaned_leading.split())
 
     if not is_playable(normalized):
         return ""

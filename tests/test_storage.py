@@ -576,3 +576,31 @@ def test_library_store_vault_stem_disambiguation_and_legacy_migration(
     assert migrated.get_book("leg-1").vault_stem == "Crime Vol. 1"  # type: ignore[union-attr]
     assert migrated.get_book("leg-2").vault_stem == "Crime Vol. 1 (2)"  # type: ignore[union-attr]
     assert migrated.get_book("leg-3").vault_stem == "book"  # type: ignore[union-attr]
+
+
+def test_library_store_wal_synchronous_and_nocase_index_plan(tmp_path: Path) -> None:
+    store = LibraryStore(tmp_path / "library.db")
+    saved = store.save_book(
+        _make_parsed_book(title="Karamazov", file_hash="hash-wal"),
+        epub_path=tmp_path / "books" / "Karamazov.epub",
+        book_id="b-wal",
+        vault_stem="Karamazov",
+    ).book
+
+    with store._connection() as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
+        foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        plan_rows = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM books WHERE vault_stem = ? COLLATE NOCASE LIMIT 1",
+            ("karamazov",),
+        ).fetchall()
+
+    assert str(journal_mode).lower() == "wal"
+    assert int(synchronous) == 1
+    assert int(foreign_keys) == 1
+    plan_text = " ".join(str(row[-1]) for row in plan_rows)
+    assert "idx_books_vault_stem" in plan_text
+
+    assert store.get_book_by_vault_stem("KARAMAZOV") == saved
+    assert store.get_book_by_vault_stem("missing") is None

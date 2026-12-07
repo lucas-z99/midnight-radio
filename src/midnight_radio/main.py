@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import os
 import subprocess
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -40,7 +43,7 @@ from midnight_radio.config import (
     sanitize_vault_stem,
     seed_vault_files,
 )
-from midnight_radio.models import BookRecord, ChapterSummary, ReadingState
+from midnight_radio.models import BookRecord, ChapterSummary, Chunk, ReadingState
 from midnight_radio.parsers import BookParseError, BookParser, EpubParser
 from midnight_radio.storage import BookNotFoundError, LibraryStore
 from midnight_radio.tts import (
@@ -82,6 +85,66 @@ _PLACEHOLDER_HTML = """<!DOCTYPE html>
 """
 
 _UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+_CHAPTER_CHUNK_CACHE_SIZE = 16
+
+_ChapterChunkCacheKey = tuple[int, str, int, int, int]
+
+
+@dataclass(frozen=True)
+class _CachedChapterChunks:
+    vault_stem: str
+    chunks: tuple[Chunk, ...]
+
+
+class _ChapterChunkCache:
+    """Thread-safe bounded LRU cache for derived chapter chunks."""
+
+    def __init__(self, max_entries: int = _CHAPTER_CHUNK_CACHE_SIZE) -> None:
+        if max_entries <= 0:
+            raise ValueError("max_entries must be > 0")
+        self._max_entries = max_entries
+        self._entries: OrderedDict[_ChapterChunkCacheKey, _CachedChapterChunks] = OrderedDict()
+        self._generation = 0
+        self._lock = threading.Lock()
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def get(self, key: _ChapterChunkCacheKey) -> _CachedChapterChunks | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry
+
+    def put(
+        self,
+        key: _ChapterChunkCacheKey,
+        value: _CachedChapterChunks,
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
+        with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def invalidate_book(self, book_id: str) -> None:
+        with self._lock:
+            self._generation += 1
+            stale_keys = [key for key in self._entries if key[1] == book_id]
+            for key in stale_keys:
+                del self._entries[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
 
 
 class _OptionalStaticFiles(StaticFiles):
@@ -225,6 +288,7 @@ def create_app(
             return cached
 
     resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
+    chapter_chunk_cache = _ChapterChunkCache(max_entries=_CHAPTER_CHUNK_CACHE_SIZE)
 
     def _resolve_chunker_config(
         *,
@@ -236,6 +300,39 @@ def create_app(
             target_chars=target_chars,
             max_chars=max_chars,
         )
+
+    async def _get_cached_chapter_chunks(
+        library: LibraryStore,
+        book_id: str,
+        chapter_index: int,
+        chunker_cfg: ChunkerConfig,
+    ) -> _CachedChapterChunks:
+        cache_key: _ChapterChunkCacheKey = (
+            id(library),
+            book_id,
+            chapter_index,
+            chunker_cfg.target_chars,
+            chunker_cfg.max_chars,
+        )
+        cached = chapter_chunk_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        gen = chapter_chunk_cache.generation()
+
+        def _load_and_chunk() -> _CachedChapterChunks:
+            book = library.get_book(book_id)
+            if book is None:
+                raise HTTPException(status_code=404, detail="Book not found")
+            chapter = library.get_chapter(book_id, chapter_index)
+            if chapter is None:
+                raise HTTPException(status_code=404, detail="Chapter not found")
+            computed = tuple(chunk_chapter(chapter.paragraphs, config=chunker_cfg))
+            return _CachedChapterChunks(vault_stem=book.vault_stem, chunks=computed)
+
+        entry = await asyncio.to_thread(_load_and_chunk)
+        chapter_chunk_cache.put(cache_key, entry, expected_generation=gen)
+        return entry
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -264,6 +361,7 @@ def create_app(
     app.state.git_runner = resolved_git_runner
     app.state.lexicon_lookup_factory = resolved_lexicon_factory
     app.state.static_dir = resolved_static_dir
+    app.state.chapter_chunk_cache = chapter_chunk_cache
 
     app.mount(
         "/static",
@@ -371,9 +469,11 @@ def create_app(
 
         try:
             total_bytes = 0
+            hasher = hashlib.sha256()
             with tmp_path.open("wb") as out_file:
                 while chunk := await file.read(_UPLOAD_READ_CHUNK_BYTES):
                     total_bytes += len(chunk)
+                    hasher.update(chunk)
                     out_file.write(chunk)
                 out_file.flush()
         finally:
@@ -383,7 +483,21 @@ def create_app(
             tmp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="Uploaded EPUB file is empty")
 
+        upload_hash = hasher.hexdigest()
         try:
+            existing_by_upload_hash = await asyncio.to_thread(
+                library.get_book_by_hash,
+                upload_hash,
+            )
+            if existing_by_upload_hash is not None:
+                tmp_path.unlink(missing_ok=True)
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "book": _book_to_dict(existing_by_upload_hash),
+                        "already_exists": True,
+                    },
+                )
             parsed = await asyncio.to_thread(resolved_parser.parse, tmp_path)
         except BookParseError as exc:
             tmp_path.unlink(missing_ok=True)
@@ -442,6 +556,7 @@ def create_app(
     async def delete_book(book_id: str) -> Response:
         library = _get_store(app)
         deleted = library.delete_book(book_id, delete_file=True)
+        chapter_chunk_cache.invalidate_book(book_id)
         if deleted is None:
             raise HTTPException(status_code=404, detail="Book not found")
         if deleted.vault_stem:
@@ -482,14 +597,13 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         library = _get_store(app)
-        if library.get_book(book_id) is None:
-            raise HTTPException(status_code=404, detail="Book not found")
-        chapter = library.get_chapter(book_id, chapter_index)
-        if chapter is None:
-            raise HTTPException(status_code=404, detail="Chapter not found")
-
-        chunks = chunk_chapter(chapter.paragraphs, config=chunker_cfg)
-        return [chunk.to_api_dict() for chunk in chunks]
+        entry = await _get_cached_chapter_chunks(
+            library,
+            book_id,
+            chapter_index,
+            chunker_cfg,
+        )
+        return [chunk.to_api_dict() for chunk in entry.chunks]
 
     @app.put("/api/books/{book_id}/progress")
     async def put_book_progress(
@@ -649,14 +763,13 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         library = _get_store(app)
-        book = library.get_book(book_id)
-        if book is None:
-            raise HTTPException(status_code=404, detail="Book not found")
-        chapter = library.get_chapter(book_id, chapter_index)
-        if chapter is None:
-            raise HTTPException(status_code=404, detail="Chapter not found")
-
-        chunks = chunk_chapter(chapter.paragraphs, config=chunker_cfg)
+        entry = await _get_cached_chapter_chunks(
+            library,
+            book_id,
+            chapter_index,
+            chunker_cfg,
+        )
+        chunks = entry.chunks
         if seq < 0 or seq >= len(chunks):
             raise HTTPException(status_code=404, detail="Chunk not found")
 
@@ -666,7 +779,7 @@ def create_app(
 
         speech_text = resolved_pronunciations.apply(
             chunk.tts_text,
-            vault_stem=book.vault_stem,
+            vault_stem=entry.vault_stem,
         )
         if not is_playable(speech_text):
             speech_text = chunk.tts_text

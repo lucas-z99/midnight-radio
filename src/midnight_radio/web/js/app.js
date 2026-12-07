@@ -435,6 +435,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function formatBookProgress(entry) {
+    const chCount = Number(entry.chapter_count) || 0;
+    if (entry.reading_state) {
+      const chNum = Math.min(chCount || 1, (entry.reading_state.chapter_index || 0) + 1);
+      return `Resume at Chapter ${chNum} of ${chCount || 1}`;
+    }
+    return "Not started";
+  }
+
   function renderBooks() {
     const count = state.books.length;
     els.libraryCount.textContent = count === 1 ? "1 book" : `${count} books`;
@@ -444,6 +453,7 @@ document.addEventListener("DOMContentLoaded", () => {
     for (const entry of state.books) {
       const li = document.createElement("li");
       li.className = "book-card";
+      li.dataset.bookId = entry.id;
       if (state.currentBook && state.currentBook.id === entry.id) {
         li.classList.add("is-current");
       }
@@ -469,12 +479,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const progressEl = document.createElement("div");
       progressEl.className = "book-card-progress";
-      if (entry.reading_state) {
-        const chNum = Math.min(chCount || 1, (entry.reading_state.chapter_index || 0) + 1);
-        progressEl.textContent = `Resume at Chapter ${chNum} of ${chCount || 1}`;
-      } else {
-        progressEl.textContent = "Not started";
-      }
+      progressEl.textContent = formatBookProgress(entry);
       mainBtn.appendChild(progressEl);
 
       const actionsEl = document.createElement("div");
@@ -504,6 +509,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const openBtn = document.createElement("button");
         openBtn.type = "button";
         openBtn.className = "btn btn-secondary btn-sm";
+        openBtn.dataset.role = "open-book";
         openBtn.textContent = entry.reading_state ? "Continue" : "Read";
         openBtn.addEventListener("click", () => {
           void openBook(entry.id);
@@ -748,13 +754,35 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateLocalBookReadingState(bookId, payload) {
     const entry = state.books.find((item) => item.id === bookId);
-    if (entry) {
-      entry.reading_state = {
-        book_id: bookId,
-        ...payload,
-        updated_at: new Date().toISOString(),
-      };
+    if (!entry) return;
+
+    const prevHadState = Boolean(entry.reading_state);
+    const prevChapterIndex = entry.reading_state ? entry.reading_state.chapter_index : null;
+    entry.reading_state = {
+      book_id: bookId,
+      ...payload,
+      updated_at: new Date().toISOString(),
+    };
+
+    if (prevHadState && prevChapterIndex === entry.reading_state.chapter_index) {
+      return;
+    }
+
+    const card = Array.from(els.bookList.children).find(
+      (el) => el.dataset?.bookId === bookId,
+    );
+    if (!card) {
       renderBooks();
+      return;
+    }
+
+    const progressEl = card.querySelector(".book-card-progress");
+    if (progressEl) {
+      progressEl.textContent = formatBookProgress(entry);
+    }
+    const openBtn = card.querySelector('button[data-role="open-book"]');
+    if (openBtn) {
+      openBtn.textContent = entry.reading_state ? "Continue" : "Read";
     }
   }
 

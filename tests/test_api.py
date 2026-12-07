@@ -1329,3 +1329,124 @@ def test_startup_scan_and_scan_vault_endpoint_idempotent(tmp_path: Path) -> None
         scan3 = client.post("/api/system/scan-vault")
         assert scan3.status_code == 200
         assert scan3.json() == {"imported": 0, "total": 1}
+
+
+def test_chapter_chunk_cache_reuses_chunks_and_invalidates_on_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import midnight_radio.main as main_module
+    from midnight_radio.chunker import chunk_chapter as real_chunk_chapter
+
+    chunk_calls: list[tuple[int, int]] = []
+
+    def _spy_chunk_chapter(paragraphs, *, config=None):  # type: ignore[no-untyped-def]
+        assert config is not None
+        chunk_calls.append((config.target_chars, config.max_chars))
+        return real_chunk_chapter(paragraphs, config=config)
+
+    monkeypatch.setattr(main_module, "chunk_chapter", _spy_chunk_chapter)
+
+    client, engine, _cfg = _make_test_app(tmp_path)
+    epub_bytes = _build_sample_epub_bytes()
+
+    with client:
+        created = client.post(
+            "/api/books",
+            files={"file": ("cache-test.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert created.status_code == 201
+        book_id = created.json()["book"]["id"]
+
+        ch_resp = client.get(f"/api/books/{book_id}/chapters/0")
+        assert ch_resp.status_code == 200
+        chunks = ch_resp.json()
+        playable_seqs = [c["seq"] for c in chunks if c["playable"]]
+        assert len(playable_seqs) >= 2
+        assert chunk_calls == [(350, 450)]
+
+        # Multiple audio requests for the same chapter & config reuse cached chunks
+        for seq in playable_seqs[:2]:
+            audio_resp = client.get(f"/api/books/{book_id}/chapters/0/chunks/{seq}/audio")
+            assert audio_resp.status_code == 200
+        assert chunk_calls == [(350, 450)]
+
+        # Distinct chunker overrides compute and cache under a separate key
+        override_resp = client.get(
+            f"/api/books/{book_id}/chapters/0",
+            params={"target_chars": 40, "max_chars": 60},
+        )
+        assert override_resp.status_code == 200
+        assert chunk_calls == [(350, 450), (40, 60)]
+
+        # Pronunciation edits still apply on cached chunks without re-chunking
+        put_pron = client.put(
+            f"/api/books/{book_id}/pronunciations",
+            json={"First": "Furst"},
+        )
+        assert put_pron.status_code == 200
+        updated_audio = client.get(
+            f"/api/books/{book_id}/chapters/0/chunks/{playable_seqs[1]}/audio"
+        )
+        assert updated_audio.status_code == 200
+        assert "Furst" in engine.calls[-1][0]
+        assert chunk_calls == [(350, 450), (40, 60)]
+
+        # Deleting the book invalidates cached chunks so subsequent reads return 404
+        assert client.delete(f"/api/books/{book_id}").status_code == 204
+        assert client.get(f"/api/books/{book_id}/chapters/0").status_code == 404
+        assert (
+            client.get(
+                f"/api/books/{book_id}/chapters/0/chunks/{playable_seqs[0]}/audio"
+            ).status_code
+            == 404
+        )
+
+
+def test_duplicate_upload_skips_reparse_via_sha256_precheck(tmp_path: Path) -> None:
+    from midnight_radio.models import ParsedBook
+    from midnight_radio.parsers import EpubParser
+
+    class _CountingParser:
+        def __init__(self) -> None:
+            self._inner = EpubParser()
+            self.parse_calls = 0
+
+        def parse(self, path: Path) -> ParsedBook:
+            self.parse_calls += 1
+            return self._inner.parse(path)
+
+    counting_parser = _CountingParser()
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
+    app = create_app(
+        cfg,
+        parser=counting_parser,
+        engine=FakeTTSEngine(ready=True),
+        static_dir=tmp_path / "empty_web",
+    )
+    epub_bytes = _build_sample_epub_bytes(title="Precheck Book")
+
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/books",
+            files={"file": ("first.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert first.status_code == 201
+        assert first.json()["already_exists"] is False
+        assert counting_parser.parse_calls == 1
+
+        dup = client.post(
+            "/api/books",
+            files={"file": ("second-name.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert dup.status_code == 200
+        assert dup.json()["already_exists"] is True
+        assert dup.json()["book"]["id"] == first.json()["book"]["id"]
+        assert counting_parser.parse_calls == 1
+
+        bad = client.post(
+            "/api/books",
+            files={"file": ("corrupt.epub", b"not-a-zip", "application/epub+zip")},
+        )
+        assert bad.status_code == 400
+        assert counting_parser.parse_calls == 2

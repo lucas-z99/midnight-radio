@@ -692,33 +692,34 @@ def chunk_chapter_with_outliers(
             continue
 
         whole_display = outer.slice(paragraph.text)
-        whole_tts = normalize_for_tts(whole_display, kind=paragraph.kind)
-        if not is_playable(whole_tts):
-            seq = len(chunks)
-            chunks.append(
-                Chunk(
-                    seq=seq,
-                    paragraph_index=paragraph.index,
-                    char_start=outer.start,
-                    char_end=outer.end,
-                    kind=paragraph.kind,
-                    playable=False,
-                    display_text=whole_display,
-                    tts_text="",
-                    hard_split=False,
+        if not is_playable(whole_display):
+            whole_tts = normalize_for_tts(whole_display, kind=paragraph.kind)
+            if not is_playable(whole_tts):
+                seq = len(chunks)
+                chunks.append(
+                    Chunk(
+                        seq=seq,
+                        paragraph_index=paragraph.index,
+                        char_start=outer.start,
+                        char_end=outer.end,
+                        kind=paragraph.kind,
+                        playable=False,
+                        display_text=whole_display,
+                        tts_text="",
+                        hard_split=False,
+                    )
                 )
-            )
-            dividers.append(
-                DividerOutlier(
-                    seq=seq,
-                    paragraph_index=paragraph.index,
-                    kind=paragraph.kind,
-                    char_start=outer.start,
-                    char_end=outer.end,
-                    display_text=whole_display,
+                dividers.append(
+                    DividerOutlier(
+                        seq=seq,
+                        paragraph_index=paragraph.index,
+                        kind=paragraph.kind,
+                        char_start=outer.start,
+                        char_end=outer.end,
+                        display_text=whole_display,
+                    )
                 )
-            )
-            continue
+                continue
 
         sentences = split_sentences(paragraph.text)
         groups, pending_hard_records = _pack_paragraph_sentences(
