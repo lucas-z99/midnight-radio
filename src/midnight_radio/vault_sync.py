@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -82,6 +83,9 @@ def run_git_command(
     timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command without shell expansion and capture UTF-8 output."""
+    kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     return subprocess.run(
         list(args),
         shell=False,
@@ -92,6 +96,7 @@ def run_git_command(
         env=dict(env),
         timeout=timeout,
         check=False,
+        **kwargs,
     )
 
 

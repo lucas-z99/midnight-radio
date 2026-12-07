@@ -18,9 +18,16 @@ dependencies = [
     "onnxruntime>=1.20.1",
     "phonemizer-fork>=3.3.2",
     "python-multipart>=0.0.18",
+    "pywebview>=5.3",
     "spacy>=3.8.0,<3.9.0",
     "uvicorn[standard]>=0.32",
 ]
+
+[project.scripts]
+midnight-radio = "midnight_radio.desktop:main"
+
+[project.gui-scripts]
+midnight-radio-app = "midnight_radio.desktop:main"
 
 [dependency-groups]
 dev = [
