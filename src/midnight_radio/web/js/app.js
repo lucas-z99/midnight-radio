@@ -9,7 +9,6 @@ import {
   getChunkerOverrides,
   openVaultFolder,
   saveProgress,
-  scanVaultBooks,
   startModelDownload,
   syncVaultToGitHub,
   uploadBook,
@@ -73,8 +72,6 @@ document.addEventListener("DOMContentLoaded", () => {
     importPronunciationsBtn: document.getElementById("import-pronunciations-btn"),
     pronunciationsFileInput: document.getElementById("pronunciations-file-input"),
     openVaultBtn: document.getElementById("open-vault-btn"),
-    scanVaultBtn: document.getElementById("scan-vault-btn"),
-    scanVaultLabel: document.getElementById("scan-vault-label"),
     syncVaultBtn: document.getElementById("sync-vault-btn"),
     syncVaultLabel: document.getElementById("sync-vault-label"),
     overlayBackdrop: document.getElementById("overlay-backdrop"),
@@ -139,7 +136,6 @@ document.addEventListener("DOMContentLoaded", () => {
     isDownloadingPrompt: false,
     isImportingPronunciations: false,
     isOpeningVault: false,
-    isScanningVault: false,
     isSyncingVault: false,
     readerFont: DEFAULT_READER_FONT,
     readerFontSize: DEFAULT_READER_SIZE,
@@ -1158,43 +1154,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function handleScanVaultBooks() {
-    if (state.isScanningVault) return;
-    state.isScanningVault = true;
-    if (els.scanVaultBtn) {
-      els.scanVaultBtn.disabled = true;
-      els.scanVaultBtn.setAttribute("aria-busy", "true");
-    }
-    if (els.scanVaultLabel) {
-      els.scanVaultLabel.textContent = "Scanning…";
-    }
-    try {
-      const result = await scanVaultBooks();
-      const imported = Number(result?.imported ?? 0);
-      await refreshBooks();
-      const msg =
-        imported === 0
-          ? "Vault scan complete: 0 new books found."
-          : `Imported ${imported} new ${imported === 1 ? "book" : "books"} from vault.`;
-      showToast(msg);
-      state.toolsMenuOpen = false;
-      syncOverlayUI();
-    } catch (err) {
-      showToast(err?.detail || err?.message || "Failed to scan vault books.", {
-        isError: true,
-      });
-    } finally {
-      state.isScanningVault = false;
-      if (els.scanVaultBtn) {
-        els.scanVaultBtn.disabled = false;
-        els.scanVaultBtn.removeAttribute("aria-busy");
-      }
-      if (els.scanVaultLabel) {
-        els.scanVaultLabel.textContent = "Scan vault books";
-      }
-    }
-  }
-
   async function handleSyncVault() {
     if (state.isSyncingVault || !state.health.vaultGitEnabled) return;
     state.isSyncingVault = true;
@@ -1294,13 +1253,6 @@ document.addEventListener("DOMContentLoaded", () => {
       syncOverlayUI();
       void handleOpenVaultFolder();
     });
-
-    if (els.scanVaultBtn) {
-      els.scanVaultBtn.addEventListener("click", (e) => {
-        blurPointerButton(e);
-        void handleScanVaultBooks();
-      });
-    }
 
     if (els.syncVaultBtn) {
       els.syncVaultBtn.addEventListener("click", (e) => {

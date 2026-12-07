@@ -268,16 +268,6 @@ export function openVaultFolder() {
 }
 
 /**
- * Scan vault/books/*.epub and import any new books into the library.
- * @returns {Promise<{ imported: number, total: number }>}
- */
-export function scanVaultBooks() {
-  return requestJson("/api/system/scan-vault", {
-    method: "POST",
-  });
-}
-
-/**
  * Commit and push changes in the optional vault/ Git repository.
  * @returns {Promise<{ status: "pushed" | "up_to_date", message: string }>}
  */

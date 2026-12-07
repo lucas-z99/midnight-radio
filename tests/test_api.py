@@ -181,11 +181,11 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
             'id="download-prompt-btn"',
             'id="import-pronunciations-btn"',
             'id="open-vault-btn"',
-            'id="scan-vault-btn"',
             'id="sync-vault-btn"',
             'aria-pressed="false"',
         ):
             assert element_id in root_resp.text
+        assert 'id="scan-vault-btn"' not in root_resp.text
 
         sync_btn_start = root_resp.text.index('id="sync-vault-btn"')
         sync_btn_end = root_resp.text.index(">", sync_btn_start)
