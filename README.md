@@ -1,17 +1,22 @@
-### What
-Personal book reader made with T3 and Neon
+## Why
 
-A chance to chew through that piles of EPUB
+Read out books
 
-### How
-TTS + WebUI
-
-(made with T3 and Neon)
+A chance to chew through your piles of EPUB
 
 
-### Features
 
- - Customize pronunciation with `phonemes.json`
+## How
+WebUI =
+
+TTS =
+
+PDF to EPUB = datalab-to/Marker
+
+
+## Nice little things
+
+ - Customize pronunciation with `phonemes.json`, handling non-standard words
 ```
 eg. "FireDoor Pavlovich KeyRamenZov" ->
 
@@ -36,15 +41,19 @@ vault/
  ```
 
 
-### Next Ideas
- - PDF
+## Kanban
+
+### Crazy ones
+ - different voice for different charactor? (but first have fun figuring out who's talking)
  - `codeshape` but for books?
- - more tones for different books: story telling, futuristic/odd, classic, documentory
- - different voice for different charactor ('d be fun figuring out who's talking)
 
-
-### Fixed (but still observing)
+### PDF
+ - PDF
  - common pitfalls when EPUB is auto converted
- - handling non-standard english, eg "FireDoor Pavlovich KeRaMeZov"
- - odd sentences lile "soon, soon" or "I... don't... think"
+
+### Voice
+ - more tones for different books: story telling, futuristic/odd, classic, documentory
+ - deal with odd sentences lile "soon, soon" or "I... don't... think"
+
+
 
