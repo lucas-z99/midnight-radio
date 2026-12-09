@@ -36,6 +36,10 @@ DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 _DWMWA_USE_IMMERSIVE_DARK_MODE_FALLBACK = 19
 _MB_ICONERROR = 0x10
+_MB_YESNO = 0x04
+_MB_ICONWARNING = 0x30
+_MB_DEFBUTTON2 = 0x100
+_IDYES = 6
 
 
 def resolve_project_root(module_file: Path | None = None) -> Path | None:
@@ -316,6 +320,36 @@ def _apply_windows_window_chrome(window: Any, icon_path: Path | None = None) -> 
             logger.debug("Could not set native window icon from %s", icon_path, exc_info=True)
 
 
+def _confirm_close_active_imports(window: Any, active_count: int) -> bool:
+    """Ask the user whether to cancel active PDF conversions when closing the window."""
+    if sys.platform != "win32":
+        return True
+    hwnd_arg: Any = None
+    try:
+        native = getattr(window, "native", None)
+        if native is not None:
+            hwnd_arg = ctypes.c_void_p(int(native.Handle.ToInt64()))
+    except Exception:
+        hwnd_arg = None
+
+    noun = "PDF conversion is" if active_count == 1 else "PDF conversions are"
+    message = (
+        f"{active_count} {noun} still running in the background.\n\n"
+        "Close Midnight Radio and cancel the conversion?"
+    )
+    try:
+        choice = ctypes.windll.user32.MessageBoxW(
+            hwnd_arg,
+            message,
+            WINDOW_TITLE,
+            _MB_YESNO | _MB_ICONWARNING | _MB_DEFBUTTON2,
+        )
+        return int(choice) == _IDYES
+    except Exception:
+        logger.debug("Could not display active-import close confirmation", exc_info=True)
+        return True
+
+
 def _show_fatal_error(message: str, *, log_path: Path | None = None) -> None:
     """Log a fatal startup error and display a dialog when running windowless."""
     logger.error("%s", message)
@@ -426,6 +460,7 @@ def launch_desktop(
     app_factory: Callable[[AppConfig], Any] | None = None,
     webview_module: Any | None = None,
     on_started: Callable[[Any], None] | None = None,
+    confirm_close_active_imports: Callable[[int], bool] | None = None,
 ) -> int:
     """Start the local FastAPI backend and open Midnight Radio in a desktop window."""
     project_root = resolve_project_root()
@@ -481,6 +516,23 @@ def launch_desktop(
                 _apply_windows_window_chrome(window, icon_file)
 
             window.events.before_show += _on_before_show
+
+        if (
+            window is not None
+            and hasattr(window, "events")
+            and hasattr(window.events, "closing")
+        ):
+            def _on_closing(*_args: Any) -> bool:
+                app_state = getattr(app, "state", None)
+                pdf_svc = getattr(app_state, "pdf_import_service", None)
+                active = pdf_svc.active_job_count() if pdf_svc is not None else 0
+                if active <= 0:
+                    return True
+                if confirm_close_active_imports is not None:
+                    return bool(confirm_close_active_imports(active))
+                return _confirm_close_active_imports(window, active)
+
+            window.events.closing += _on_closing
 
         start_kwargs: dict[str, Any] = {
             "gui": "edgechromium" if sys.platform == "win32" else None,

@@ -205,7 +205,10 @@ class _FakeWebview:
         win = SimpleNamespace(
             title=title,
             kwargs=kwargs,
-            events=SimpleNamespace(before_show=_FakeEvent()),
+            events=SimpleNamespace(
+                before_show=_FakeEvent(),
+                closing=_FakeEvent(),
+            ),
         )
         self.created_windows.append({"title": title, **kwargs, "window": win})
         return win
@@ -319,3 +322,46 @@ def test_midnight_radio_ico_is_valid() -> None:
 
     assert found_sizes == [16, 32, 48, 64, 256]
     assert os.fspath(ico_path).endswith("midnight-radio.ico")
+
+
+def test_desktop_closing_confirms_only_when_pdf_imports_active(tmp_path: Path) -> None:
+    cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
+    active_counts = [0]
+    prompts: list[int] = []
+    confirm_result = [False]
+    closing_results: list[list[Any]] = []
+
+    class _ClosingFakeWebview(_FakeWebview):
+        def start(self, **kwargs: Any) -> None:
+            self.start_calls.append(kwargs)
+            closing_event = self.created_windows[0]["window"].events.closing
+            # 1. Idle (0 active): closes immediately without prompting.
+            active_counts[0] = 0
+            closing_results.append([h() for h in closing_event.handlers])
+            # 2. Active import & user declines -> handler returns False (blocks close).
+            active_counts[0] = 2
+            confirm_result[0] = False
+            closing_results.append([h() for h in closing_event.handlers])
+            # 3. Active import & user confirms -> handler returns True (allows close).
+            confirm_result[0] = True
+            closing_results.append([h() for h in closing_event.handlers])
+
+    def _app_factory(config: AppConfig) -> Any:
+        created = create_app(config, engine=_FakeTTSEngine())
+        created.state.pdf_import_service.active_job_count = lambda: active_counts[0]  # type: ignore[method-assign]
+        return created
+
+    def _confirm(count: int) -> bool:
+        prompts.append(count)
+        return confirm_result[0]
+
+    desktop.launch_desktop(
+        port=0,
+        config=cfg,
+        app_factory=_app_factory,
+        webview_module=_ClosingFakeWebview(),
+        confirm_close_active_imports=_confirm,
+    )
+
+    assert prompts == [2, 2]
+    assert closing_results == [[True], [False], [True]]

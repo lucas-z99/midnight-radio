@@ -96,7 +96,25 @@ export function fetchBooks() {
 }
 
 /**
- * Upload an .epub file to the library.
+ * Fetch active/finished PDF import jobs and PDF model readiness.
+ * @returns {Promise<{ jobs: Array<object>, active_count: number, pdf_model: { status: string, error: string | null } }>}
+ */
+export function fetchImports() {
+  return requestJson("/api/imports");
+}
+
+export function startPdfModelDownload() {
+  return requestJson("/api/imports/models/download", { method: "POST" });
+}
+
+export function cancelOrDismissImport(jobId) {
+  return requestJson(`/api/imports/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * Upload an .epub or .pdf file to the library.
  * @param {File} file
  */
 export function uploadBook(file) {

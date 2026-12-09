@@ -758,6 +758,104 @@ body[data-mode="library"] .tools-menu-section:not(.reader-only) {
   gap: 8px;
 }
 
+.library-import-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  animation: mr-pulse 2s ease-in-out infinite;
+}
+
+@keyframes mr-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.68;
+  }
+}
+
+.book-card.is-importing {
+  border-color: rgba(224, 164, 88, 0.45);
+  background: rgba(224, 164, 88, 0.06);
+}
+
+.book-card.is-import-error {
+  border-color: rgba(226, 109, 109, 0.45);
+  background: rgba(226, 109, 109, 0.07);
+}
+
+.book-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.book-format-badge {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(224, 164, 88, 0.35);
+  color: var(--accent-strong);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.import-stage-row {
+  margin-top: 4px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.import-stage-row.is-error {
+  color: #f4a4a4;
+}
+
+.import-progress-track {
+  margin-top: 8px;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.import-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.import-progress-fill.is-indeterminate {
+  width: 35%;
+  animation: mr-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes mr-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
 /* Reader Workspace */
 .reader-workspace {
   flex: 1 1 auto;

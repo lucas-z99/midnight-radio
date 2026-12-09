@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>Midnight Radio — EPUB TTS Reader</title>
+  <title>Midnight Radio — Book TTS Reader</title>
   <link
     rel="icon"
     type="image/svg+xml"
@@ -89,6 +89,7 @@
             <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
           </svg>
           <span>Library</span>
+          <span id="library-import-badge" class="library-import-badge" hidden></span>
         </button>
 
         <div class="tools-menu-wrapper">
@@ -313,7 +314,7 @@
           <div>
             <h1 class="library-title">Your Library</h1>
             <p class="library-subtitle">
-              Import local EPUB books for calm, offline late-night listening.
+              Import local EPUB or PDF books for calm, offline late-night listening.
             </p>
           </div>
           <button
@@ -335,13 +336,13 @@
           class="epub-dropzone"
           role="button"
           tabindex="0"
-          aria-label="Import EPUB file. Click or drag and drop an .epub file."
+          aria-label="Import EPUB or PDF file. Click or drag and drop an .epub or .pdf file."
         >
           <input
             id="epub-file-input"
             class="sr-only"
             type="file"
-            accept=".epub,application/epub+zip"
+            accept=".epub,.pdf,application/epub+zip,application/pdf"
             multiple
           />
           <div class="dropzone-icon" aria-hidden="true">
@@ -352,7 +353,7 @@
             </svg>
           </div>
           <div class="dropzone-copy">
-            <strong>Drop an <code>.epub</code> here</strong> or <span class="dropzone-link">browse files</span>
+            <strong>Drop an <code>.epub</code> or <code>.pdf</code> here</strong> or <span class="dropzone-link">browse files</span>
           </div>
           <div id="upload-status" class="upload-status" aria-live="polite"></div>
         </div>
@@ -363,7 +364,7 @@
         </div>
 
         <div id="library-empty" class="library-empty" hidden>
-          No books imported yet. Add an EPUB above to start listening.
+          No books imported yet. Add an EPUB or PDF above to start listening.
         </div>
 
         <ul id="book-list" class="book-list"></ul>

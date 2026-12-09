@@ -156,6 +156,16 @@ class AppConfig:
         )
 
     @property
+    def pdf_models_dir(self) -> Path:
+        """Directory holding Indra ONNX layout and OCR models for PDF ingestion."""
+        return self.models_dir / "indra"
+
+    @property
+    def temp_dir(self) -> Path:
+        """Scratch directory for transient PDF conversion files."""
+        return self.data_dir / "tmp"
+
+    @property
     def db_path(self) -> Path:
         """SQLite database path."""
         return (
@@ -183,8 +193,8 @@ class AppConfig:
         )
 
     def ensure_dirs(self) -> None:
-        """Create configured runtime data, models, and database parent directories."""
-        for directory in (self.data_dir, self.models_dir, self.db_path.parent):
+        """Create configured runtime data, models, temp, and database parent directories."""
+        for directory in (self.data_dir, self.models_dir, self.temp_dir, self.db_path.parent):
             directory.mkdir(parents=True, exist_ok=True)
 
     @classmethod

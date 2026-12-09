@@ -1,15 +1,18 @@
 import {
+  cancelOrDismissImport,
   deleteBook,
   downloadPronunciationPrompt,
   fetchBookDetail,
   fetchBooks,
   fetchChapterChunks,
   fetchHealth,
+  fetchImports,
   fetchVoices,
   getChunkerOverrides,
   openVaultFolder,
   saveProgress,
   startModelDownload,
+  startPdfModelDownload,
   syncVaultToGitHub,
   uploadBook,
   uploadBookPronunciations,
@@ -24,6 +27,7 @@ import {
 import { ReaderView, bindKeyboardShortcuts } from "./reader.js";
 
 const HEALTH_POLL_MS = 1500;
+const IMPORT_POLL_MS = 1200;
 const PROGRESS_SAVE_DEBOUNCE_MS = 700;
 const MOBILE_BREAKPOINT_PX = 900;
 const READER_FONT_KEY = "midnightRadio.readerFontFamily";
@@ -61,6 +65,7 @@ document.addEventListener("DOMContentLoaded", () => {
     headerChapterTitle: document.getElementById("header-chapter-title"),
 
     libraryToggleBtn: document.getElementById("library-toggle-btn"),
+    libraryImportBadge: document.getElementById("library-import-badge"),
     libraryCloseBtn: document.getElementById("library-close-btn"),
     toolsMenuBtn: document.getElementById("tools-menu-btn"),
     toolsMenu: document.getElementById("tools-menu"),
@@ -121,8 +126,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const state = {
     mode: "library", // "library" | "reader"
     health: { status: "ready", error: null, vaultGitEnabled: false },
+    pdfModel: { status: "ready", error: null },
     voices: [],
     books: [],
+    importJobs: [],
     currentBook: null,
     chapters: [],
     currentChapterIndex: 0,
@@ -141,7 +148,10 @@ document.addEventListener("DOMContentLoaded", () => {
     readerFontSize: DEFAULT_READER_SIZE,
     confirmDeleteBookId: null,
     healthPollTimer: null,
+    importPollTimer: null,
     progressSaveTimer: null,
+    seenCompletedJobIds: new Set(),
+    seenFailedJobIds: new Set(),
   };
 
   function showToast(message, { isError = false, durationMs = 3600 } = {}) {
@@ -283,8 +293,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function renderHealthBanner() {
-    const { status, error } = state.health;
-    if (status === "ready") {
+    const kokoroStatus = state.health.status;
+    const kokoroError = state.health.error;
+    const pdfStatus = state.pdfModel.status;
+    const pdfError = state.pdfModel.error;
+
+    if (kokoroStatus === "ready" && pdfStatus === "ready") {
       els.modelBanner.hidden = true;
       els.modelBannerSpinner.hidden = true;
       els.modelBannerError.hidden = true;
@@ -293,12 +307,27 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const kokoroLoading = kokoroStatus === "loading";
+    const pdfLoading = pdfStatus === "loading";
+    const kokoroMissing = kokoroStatus === "missing_model";
+    const pdfMissing = pdfStatus === "missing_model";
+
     els.modelBanner.hidden = false;
-    if (status === "loading") {
+    if (kokoroLoading || pdfLoading) {
       els.modelBannerSpinner.hidden = false;
-      els.modelBannerTitle.textContent = "Downloading Kokoro voice model…";
-      els.modelBannerText.textContent =
-        "Pulling kokoro-v1.0.onnx and voices-v1.0.bin into data/models/.";
+      if (kokoroLoading && pdfLoading) {
+        els.modelBannerTitle.textContent = "Downloading voice & PDF models…";
+        els.modelBannerText.textContent =
+          "Pulling Kokoro voice weights and Indra ONNX PDF layout models into data/models/.";
+      } else if (kokoroLoading) {
+        els.modelBannerTitle.textContent = "Downloading Kokoro voice model…";
+        els.modelBannerText.textContent =
+          "Pulling kokoro-v1.0.onnx and voices-v1.0.bin into data/models/.";
+      } else {
+        els.modelBannerTitle.textContent = "Downloading PDF layout model…";
+        els.modelBannerText.textContent =
+          "Pulling Indra ONNX layout models into data/models/indra/.";
+      }
       els.modelBannerError.hidden = true;
       els.modelBannerError.textContent = "";
       els.modelDownloadBtn.disabled = true;
@@ -309,14 +338,29 @@ document.addEventListener("DOMContentLoaded", () => {
 
     stopHealthPolling();
     els.modelBannerSpinner.hidden = true;
-    els.modelBannerTitle.textContent = "Kokoro voice model weights are missing.";
-    els.modelBannerText.textContent =
-      "Download the local ONNX voice model (~300 MB) to enable offline playback.";
+    const combinedError = [kokoroError, pdfError].filter(Boolean).join(" | ");
+
+    if (kokoroMissing && pdfMissing) {
+      els.modelBannerTitle.textContent = "Voice & PDF models are not downloaded yet.";
+      els.modelBannerText.textContent =
+        "Download the local Kokoro voice model (~300 MB) and PDF layout model (~120 MB) for offline reading.";
+      els.modelDownloadBtn.textContent = combinedError ? "Retry Download" : "Download Models";
+    } else if (kokoroMissing) {
+      els.modelBannerTitle.textContent = "Kokoro voice model weights are missing.";
+      els.modelBannerText.textContent =
+        "Download the local ONNX voice model (~300 MB) to enable offline playback.";
+      els.modelDownloadBtn.textContent = combinedError ? "Retry Download" : "Download Model";
+    } else {
+      els.modelBannerTitle.textContent = "PDF layout model weights are not downloaded yet.";
+      els.modelBannerText.textContent =
+        "Download the local Indra ONNX layout model (~120 MB) to convert PDF books offline.";
+      els.modelDownloadBtn.textContent = combinedError ? "Retry Download" : "Download PDF Model";
+    }
+
     els.modelDownloadBtn.disabled = false;
-    els.modelDownloadBtn.textContent = error ? "Retry Download" : "Download Model";
-    if (error) {
+    if (combinedError) {
       els.modelBannerError.hidden = false;
-      els.modelBannerError.textContent = `Last error: ${error}`;
+      els.modelBannerError.textContent = `Last error: ${combinedError}`;
     } else {
       els.modelBannerError.hidden = true;
       els.modelBannerError.textContent = "";
@@ -327,6 +371,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (state.healthPollTimer !== null) return;
     state.healthPollTimer = window.setInterval(() => {
       void refreshHealth({ announceReady: true });
+      if (state.pdfModel.status !== "ready") {
+        void refreshImports({ announceReady: true });
+      }
     }, HEALTH_POLL_MS);
   }
 
@@ -360,22 +407,44 @@ document.addEventListener("DOMContentLoaded", () => {
   async function triggerModelDownload() {
     els.modelDownloadBtn.disabled = true;
     try {
-      const result = await startModelDownload();
-      state.health = {
-        status: result.status || "loading",
-        error: result.error || null,
-        vaultGitEnabled: state.health.vaultGitEnabled,
-      };
+      const needKokoro = state.health.status !== "ready";
+      const needPdf = state.pdfModel.status !== "ready";
+      const tasks = [];
+      if (needKokoro) {
+        tasks.push(
+          startModelDownload().then((result) => {
+            state.health = {
+              status: result.status || "loading",
+              error: result.error || null,
+              vaultGitEnabled: state.health.vaultGitEnabled,
+            };
+          }),
+        );
+      }
+      if (needPdf) {
+        tasks.push(
+          startPdfModelDownload().then((result) => {
+            state.pdfModel = {
+              status: result.status || "loading",
+              error: result.error || null,
+            };
+          }),
+        );
+      }
+      await Promise.all(tasks);
       renderHealthBanner();
-      if (state.health.status === "ready") {
+      if (needKokoro && state.health.status === "ready") {
         showToast("Kokoro voice model is ready.");
         await refreshVoices();
+      }
+      if (needPdf && state.pdfModel.status === "ready") {
+        showToast("PDF layout model is ready.");
       }
     } catch (err) {
       showToast(err?.detail || err?.message || "Could not start model download.", {
         isError: true,
       });
-      await refreshHealth();
+      await Promise.all([refreshHealth(), refreshImports()]);
     }
   }
 
@@ -440,12 +509,216 @@ document.addEventListener("DOMContentLoaded", () => {
     return "Not started";
   }
 
+  function isActiveImportStatus(status) {
+    return (
+      status === "queued" ||
+      status === "downloading_model" ||
+      status === "running" ||
+      status === "saving"
+    );
+  }
+
+  function hasActiveImports() {
+    return state.importJobs.some((job) => isActiveImportStatus(job.status));
+  }
+
+  function upsertImportJob(job) {
+    if (!job || !job.id) return;
+    const idx = state.importJobs.findIndex((item) => item.id === job.id);
+    if (idx >= 0) {
+      state.importJobs[idx] = job;
+    } else {
+      state.importJobs.unshift(job);
+    }
+  }
+
+  function syncImportBadge() {
+    if (!els.libraryImportBadge) return;
+    const activeCount = state.importJobs.filter((job) => isActiveImportStatus(job.status)).length;
+    if (activeCount > 0) {
+      els.libraryImportBadge.hidden = false;
+      els.libraryImportBadge.textContent = String(activeCount);
+      els.libraryToggleBtn.title = `Library (${activeCount} PDF converting)`;
+    } else {
+      els.libraryImportBadge.hidden = true;
+      els.libraryImportBadge.textContent = "";
+      els.libraryToggleBtn.title = "";
+    }
+  }
+
+  function startImportPolling() {
+    if (state.importPollTimer !== null) return;
+    state.importPollTimer = window.setInterval(() => {
+      void refreshImports({ announceReady: true });
+    }, IMPORT_POLL_MS);
+  }
+
+  function stopImportPolling() {
+    if (state.importPollTimer !== null) {
+      window.clearInterval(state.importPollTimer);
+      state.importPollTimer = null;
+    }
+  }
+
+  async function handleCancelOrDismissImport(jobId) {
+    try {
+      const res = await cancelOrDismissImport(jobId);
+      if (res && res.job && res.job.status === "cancelled") {
+        state.importJobs = state.importJobs.filter((item) => item.id !== jobId);
+        void cancelOrDismissImport(jobId).catch(() => {});
+        showToast("PDF import cancelled.");
+      } else {
+        state.importJobs = state.importJobs.filter((item) => item.id !== jobId);
+      }
+      syncImportBadge();
+      renderBooks();
+    } catch (err) {
+      if (err?.status === 404) {
+        state.importJobs = state.importJobs.filter((item) => item.id !== jobId);
+        syncImportBadge();
+        renderBooks();
+        return;
+      }
+      showToast(err?.detail || "Could not cancel PDF import.", { isError: true });
+    }
+  }
+
+  async function refreshImports({ announceReady = false } = {}) {
+    const prevPdfStatus = state.pdfModel.status;
+    try {
+      const payload = await fetchImports();
+      const jobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
+      state.importJobs = jobs;
+
+      if (payload?.pdf_model) {
+        state.pdfModel = {
+          status: payload.pdf_model.status || "missing_model",
+          error: payload.pdf_model.error || null,
+        };
+        renderHealthBanner();
+        if (announceReady && prevPdfStatus !== "ready" && state.pdfModel.status === "ready") {
+          showToast("PDF layout model downloaded and ready.");
+        }
+      }
+
+      let hasNewCompletion = false;
+      for (const job of jobs) {
+        if (job.status === "completed") {
+          if (!state.seenCompletedJobIds.has(job.id)) {
+            state.seenCompletedJobIds.add(job.id);
+            hasNewCompletion = true;
+            showToast(`Imported "${job.book?.title || job.title_hint}".`);
+          }
+          void cancelOrDismissImport(job.id).catch(() => {});
+        } else if (job.status === "failed") {
+          if (!state.seenFailedJobIds.has(job.id)) {
+            state.seenFailedJobIds.add(job.id);
+            showToast(job.error || `Failed to convert "${job.title_hint}".`, {
+              isError: true,
+            });
+          }
+        } else if (job.status === "cancelled") {
+          void cancelOrDismissImport(job.id).catch(() => {});
+        }
+      }
+
+      if (hasNewCompletion) {
+        await refreshBooks();
+      } else {
+        renderBooks();
+      }
+      syncImportBadge();
+
+      const activeCount = Number(payload?.active_count ?? 0);
+      if (activeCount > 0 || state.pdfModel.status === "loading") {
+        startImportPolling();
+      } else {
+        stopImportPolling();
+      }
+    } catch {
+      // Keep current state if transient poll fails.
+    }
+  }
+
+  function renderImportCard(job) {
+    const isFailed = job.status === "failed";
+    const isActive = isActiveImportStatus(job.status);
+
+    const li = document.createElement("li");
+    li.className = isFailed
+      ? "book-card is-importing is-import-error"
+      : "book-card is-importing";
+    li.dataset.importJobId = job.id;
+
+    const mainEl = document.createElement("div");
+    mainEl.className = "book-card-main";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "book-card-title-row";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "book-card-title";
+    titleEl.textContent = job.title_hint || job.filename || "Untitled PDF";
+
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "book-format-badge";
+    badgeEl.textContent = "PDF";
+
+    titleRow.appendChild(titleEl);
+    titleRow.appendChild(badgeEl);
+    mainEl.appendChild(titleRow);
+
+    const stageEl = document.createElement("div");
+    stageEl.className = isFailed ? "import-stage-row is-error" : "import-stage-row";
+    stageEl.textContent = isFailed
+      ? job.error || "Conversion failed."
+      : job.stage || "Converting…";
+    mainEl.appendChild(stageEl);
+
+    if (isActive) {
+      const track = document.createElement("div");
+      track.className = "import-progress-track";
+      const fill = document.createElement("div");
+      if (typeof job.progress === "number" && Number.isFinite(job.progress)) {
+        const pct = Math.max(4, Math.min(100, Math.round(job.progress * 100)));
+        fill.className = "import-progress-fill";
+        fill.style.width = `${pct}%`;
+      } else {
+        fill.className = "import-progress-fill is-indeterminate";
+      }
+      track.appendChild(fill);
+      mainEl.appendChild(track);
+    }
+
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "book-card-actions";
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.className = "btn btn-secondary btn-sm";
+    actionBtn.textContent = isActive ? "Cancel" : "Dismiss";
+    actionBtn.addEventListener("click", () => {
+      void handleCancelOrDismissImport(job.id);
+    });
+    actionsEl.appendChild(actionBtn);
+
+    li.appendChild(mainEl);
+    li.appendChild(actionsEl);
+    return li;
+  }
+
   function renderBooks() {
     const count = state.books.length;
+    const visibleJobs = state.importJobs.filter(
+      (job) => job.status !== "completed" && job.status !== "cancelled",
+    );
+
     els.libraryCount.textContent = count === 1 ? "1 book" : `${count} books`;
-    els.libraryEmpty.hidden = count > 0;
+    els.libraryEmpty.hidden = count > 0 || visibleJobs.length > 0;
 
     const fragment = document.createDocumentFragment();
+    for (const job of visibleJobs) {
+      fragment.appendChild(renderImportCard(job));
+    }
     for (const entry of state.books) {
       const li = document.createElement("li");
       li.className = "book-card";
@@ -563,14 +836,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return;
 
-    const validFiles = files.filter((file) => file.name.toLowerCase().endsWith(".epub"));
+    const validFiles = files.filter((file) => {
+      const lower = file.name.toLowerCase();
+      return lower.endsWith(".epub") || lower.endsWith(".pdf");
+    });
     if (!validFiles.length) {
-      showToast("Please select a valid .epub file.", { isError: true });
+      showToast("Please select a valid .epub or .pdf file.", { isError: true });
       return;
     }
 
     els.epubDropzone.classList.add("is-uploading");
     let lastImportedId = null;
+    let instantCount = 0;
+    let queuedPdf = false;
 
     try {
       for (let i = 0; i < validFiles.length; i += 1) {
@@ -580,19 +858,35 @@ document.addEventListener("DOMContentLoaded", () => {
             ? `Importing ${i + 1} of ${validFiles.length}: ${file.name}…`
             : `Importing ${file.name}…`;
         const res = await uploadBook(file);
-        lastImportedId = res.book?.id || lastImportedId;
-        if (res.already_exists) {
-          showToast(`"${res.book.title}" is already in your library.`);
-        } else {
-          showToast(`Imported "${res.book.title}".`);
+        if (res.job) {
+          queuedPdf = true;
+          upsertImportJob(res.job);
+          syncImportBadge();
+          renderBooks();
+          startImportPolling();
+          if (res.already_queued) {
+            showToast(`"${res.job.title_hint}" is already converting.`);
+          } else {
+            showToast(`Converting "${res.job.title_hint}" in the background…`);
+          }
+        } else if (res.book) {
+          instantCount += 1;
+          lastImportedId = res.book.id || lastImportedId;
+          if (res.already_exists) {
+            showToast(`"${res.book.title}" is already in your library.`);
+          } else {
+            showToast(`Imported "${res.book.title}".`);
+          }
         }
       }
-      await refreshBooks();
-      if (validFiles.length === 1 && lastImportedId) {
+      if (instantCount > 0) {
+        await refreshBooks();
+      }
+      if (validFiles.length === 1 && !queuedPdf && lastImportedId) {
         await openBook(lastImportedId);
       }
     } catch (err) {
-      showToast(err?.detail || err?.message || "Failed to import EPUB.", { isError: true });
+      showToast(err?.detail || err?.message || "Failed to import book.", { isError: true });
     } finally {
       els.epubDropzone.classList.remove("is-uploading");
       els.uploadStatus.textContent = "";
@@ -1448,6 +1742,13 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    window.addEventListener("beforeunload", (e) => {
+      if (hasActiveImports()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+
     window.addEventListener("pagehide", () => {
       flushProgressSave({ keepalive: true });
       player.stopAndCleanup();
@@ -1478,6 +1779,7 @@ document.addEventListener("DOMContentLoaded", () => {
       refreshHealth(),
       refreshVoices(),
       refreshBooks(),
+      refreshImports(),
     ]);
 
     const hashMatch = /^#\/book\/([^/]+)$/.exec(window.location.hash);

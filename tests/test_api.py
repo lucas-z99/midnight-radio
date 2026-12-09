@@ -156,10 +156,12 @@ def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
     with custom_client:
         idx_resp = custom_client.get("/")
         assert idx_resp.status_code == 200
+        assert idx_resp.headers.get("cache-control") == "no-cache"
         assert "Custom Index" in idx_resp.text
 
         css_resp = custom_client.get("/static/app.css")
         assert css_resp.status_code == 200
+        assert css_resp.headers.get("cache-control") == "no-cache"
         assert "color: #eee" in css_resp.text
 
 

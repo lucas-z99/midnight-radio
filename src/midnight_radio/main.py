@@ -44,7 +44,8 @@ from midnight_radio.config import (
     seed_vault_files,
 )
 from midnight_radio.models import BookRecord, ChapterSummary, Chunk, ReadingState
-from midnight_radio.parsers import BookParseError, BookParser, EpubParser
+from midnight_radio.parsers import BookParseError, BookParser, EpubParser, PdfModelManager
+from midnight_radio.pdf_import import PdfImportService
 from midnight_radio.storage import BookNotFoundError, LibraryStore
 from midnight_radio.tts import (
     InvalidSpeechTextError,
@@ -153,6 +154,11 @@ class _OptionalStaticFiles(StaticFiles):
     async def check_config(self) -> None:
         return
 
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
 
 class ProgressUpdateRequest(BaseModel):
     """Request payload for saving offset-stable reading progress."""
@@ -239,6 +245,8 @@ def create_app(
     parser: BookParser | None = None,
     engine: TTSEngine | None = None,
     tts_service: TTSService | None = None,
+    pdf_model_manager: PdfModelManager | None = None,
+    pdf_import_service: PdfImportService | None = None,
     pronunciation_store: PronunciationStore | None = None,
     user_settings_store: UserSettingsStore | None = None,
     folder_opener: Callable[[Path], None] | None = None,
@@ -289,6 +297,14 @@ def create_app(
 
     resolved_static_dir = static_dir or (Path(__file__).resolve().parent / "web")
     chapter_chunk_cache = _ChapterChunkCache(max_entries=_CHAPTER_CHUNK_CACHE_SIZE)
+    resolved_pdf_model_manager = pdf_model_manager or PdfModelManager(
+        resolved_config.pdf_models_dir
+    )
+    resolved_pdf_import_service = pdf_import_service or PdfImportService(
+        resolved_config,
+        store_getter=lambda: _get_store(app),
+        model_manager=resolved_pdf_model_manager,
+    )
 
     def _resolve_chunker_config(
         *,
@@ -337,6 +353,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         resolved_config.ensure_dirs()
+        resolved_pdf_import_service.cleanup_stale_temp_files()
         library = _get_store(application)
         if resolved_config.books_dir.is_dir():
             await asyncio.to_thread(
@@ -348,6 +365,8 @@ def create_app(
         try:
             yield
         finally:
+            await resolved_pdf_import_service.shutdown()
+            await resolved_pdf_model_manager.shutdown()
             await resolved_tts_service.shutdown()
 
     app = FastAPI(title="Midnight Radio", version="0.1.0", lifespan=lifespan)
@@ -355,6 +374,8 @@ def create_app(
     app.state.store = store
     app.state.parser = resolved_parser
     app.state.tts_service = resolved_tts_service
+    app.state.pdf_model_manager = resolved_pdf_model_manager
+    app.state.pdf_import_service = resolved_pdf_import_service
     app.state.pronunciation_store = resolved_pronunciations
     app.state.user_settings_store = resolved_user_settings
     app.state.folder_opener = resolved_folder_opener
@@ -373,8 +394,8 @@ def create_app(
     async def get_root() -> Response:
         index_path = resolved_static_dir / "index.html"
         if index_path.is_file():
-            return FileResponse(index_path)
-        return HTMLResponse(_PLACEHOLDER_HTML)
+            return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(_PLACEHOLDER_HTML, headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/health")
     async def get_health() -> dict[str, Any]:
@@ -457,13 +478,104 @@ def create_app(
             for entry in library.list_books()
         ]
 
+    @app.get("/api/imports")
+    async def get_imports() -> dict[str, Any]:
+        return {
+            "jobs": resolved_pdf_import_service.list_jobs(),
+            "active_count": resolved_pdf_import_service.active_job_count(),
+            "pdf_model": resolved_pdf_model_manager.health_info(),
+        }
+
+    @app.post("/api/imports/models/download")
+    async def post_imports_models_download() -> JSONResponse:
+        result = await resolved_pdf_model_manager.start_download()
+        status_code = 200 if result["status"] == "ready" else 202
+        return JSONResponse(content=result, status_code=status_code)
+
+    @app.delete("/api/imports/{job_id}")
+    async def delete_import_job(job_id: str) -> Response:
+        job_dict, dismissed = resolved_pdf_import_service.cancel_or_dismiss(job_id)
+        if job_dict is None:
+            raise HTTPException(status_code=404, detail="Import job not found")
+        if dismissed:
+            return Response(status_code=204)
+        return JSONResponse(status_code=200, content={"job": job_dict})
+
     @app.post("/api/books")
     async def post_book(file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
-        if file.filename and Path(file.filename).suffix.lower() != ".epub":
+        suffix = Path(file.filename).suffix.lower() if file.filename else ".epub"
+        if suffix not in {".epub", ".pdf"}:
             await file.close()
-            raise HTTPException(status_code=400, detail="Uploaded file must have a .epub extension")
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file must have a .epub or .pdf extension",
+            )
 
         library = _get_store(app)
+
+        if suffix == ".pdf":
+            resolved_config.temp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_pdf = resolved_config.temp_dir / f"import-{uuid.uuid4().hex}.pdf"
+            head_bytes = bytearray()
+            total_bytes = 0
+            hasher = hashlib.sha256()
+            try:
+                with tmp_pdf.open("wb") as out_file:
+                    while chunk := await file.read(_UPLOAD_READ_CHUNK_BYTES):
+                        if len(head_bytes) < 1024:
+                            need = 1024 - len(head_bytes)
+                            head_bytes.extend(chunk[:need])
+                        total_bytes += len(chunk)
+                        hasher.update(chunk)
+                        out_file.write(chunk)
+                    out_file.flush()
+            except Exception:
+                tmp_pdf.unlink(missing_ok=True)
+                raise
+            finally:
+                await file.close()
+
+            if total_bytes == 0:
+                tmp_pdf.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail="Uploaded PDF file is empty")
+            if b"%PDF-" not in bytes(head_bytes):
+                tmp_pdf.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF")
+
+            upload_hash = hasher.hexdigest()
+            try:
+                existing_by_upload_hash = await asyncio.to_thread(
+                    library.get_book_by_hash,
+                    upload_hash,
+                )
+            except Exception:
+                tmp_pdf.unlink(missing_ok=True)
+                raise
+
+            if existing_by_upload_hash is not None:
+                tmp_pdf.unlink(missing_ok=True)
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "book": _book_to_dict(existing_by_upload_hash),
+                        "already_exists": True,
+                    },
+                )
+
+            job, already_queued = resolved_pdf_import_service.enqueue(
+                tmp_pdf,
+                filename=file.filename or "document.pdf",
+                file_hash=upload_hash,
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "job": job.to_dict(),
+                    "already_exists": False,
+                    "already_queued": already_queued,
+                },
+            )
+
         resolved_config.books_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = resolved_config.books_dir / f".upload-{uuid.uuid4().hex}.epub.tmp"
 
