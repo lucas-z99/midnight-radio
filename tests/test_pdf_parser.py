@@ -20,6 +20,7 @@ from midnight_radio.parsers.pdf import (
     inspect_pdf,
 )
 from midnight_radio.parsers.pdf_models import INDRA_REQUIRED_FILES, PdfModelManager
+from midnight_radio.parsers.pdf_worker import resolve_pdftext_workers
 
 
 def _pdf_escape(text: str) -> str:
@@ -32,6 +33,7 @@ def build_minimal_pdf_bytes(
     title: str | None = None,
     author: str | None = None,
     toc: list[tuple[str, int]] | None = None,
+    toc_dests: list[str] | None = None,
 ) -> bytes:
     """Build a valid multi-page PDF 1.4 byte payload with optional Info and Outlines."""
     objects: list[bytes] = []
@@ -87,12 +89,13 @@ def build_minimal_pdf_bytes(
             next_part = (
                 f"/Next {item_id + 1} 0 R " if idx + 1 < len(toc) else ""
             )
+            dest_spec = toc_dests[idx] if toc_dests is not None else "/XYZ 0 792 0"
             objects.append(
                 (
                     f"<< /Title ({_pdf_escape(entry_title)}) "
                     f"/Parent {outlines_id} 0 R "
                     f"{prev_part}{next_part}"
-                    f"/Dest [{target_page_id} 0 R /XYZ 0 792 0] >>"
+                    f"/Dest [{target_page_id} 0 R {dest_spec}] >>"
                 ).encode("latin-1")
             )
         objects[outlines_id - 1] = (
@@ -591,4 +594,466 @@ def test_junk_office_pdf_title_falls_back_to_filename(tmp_path: Path) -> None:
     )
     parsed = parser.parse(pdf_path)
     assert parsed.title == "Destruction And Creation"
+
+
+def test_inspect_pdf_extracts_dest_y_frac_and_ignores_defaults(tmp_path: Path) -> None:
+    toc_entries = [
+        ("XYZ Mid", 1),
+        ("FitH Lower", 1),
+        ("FitBH Upper", 1),
+        ("FitR Box", 1),
+        ("XYZ Top Default", 2),
+        ("XYZ Null", 2),
+        ("XYZ Bottom Default", 2),
+        ("Fit Whole", 2),
+    ]
+    toc_dests = [
+        "/XYZ 72 396 0",
+        "/FitH 198",
+        "/FitBH 594",
+        "/FitR 72 100 540 594",
+        "/XYZ 0 792 0",
+        "/XYZ null null null",
+        "/XYZ 0 0 0",
+        "/Fit",
+    ]
+    pdf_path = tmp_path / "dests.pdf"
+    pdf_path.write_bytes(
+        build_minimal_pdf_bytes(
+            ["Cover", "Page 1 prose " * 12, "Page 2 prose " * 12],
+            title="Dest Test",
+            author="Author",
+            toc=toc_entries,
+            toc_dests=toc_dests,
+        )
+    )
+
+    info = inspect_pdf(pdf_path)
+    assert [(e.title, e.page_index, e.y_frac) for e in info.toc] == [
+        ("XYZ Mid", 1, 0.5),
+        ("FitH Lower", 1, 0.75),
+        ("FitBH Upper", 1, 0.25),
+        ("FitR Box", 1, 0.25),
+        ("XYZ Top Default", 2, None),
+        ("XYZ Null", 2, None),
+        ("XYZ Bottom Default", 2, None),
+        ("Fit Whole", 2, None),
+    ]
+
+    rotated_pdf = tmp_path / "rotated.pdf"
+    raw_rotated = build_minimal_pdf_bytes(
+        ["Cover", "Page 1 " * 12, "Page 2 " * 12],
+        toc=[("Mid", 1), ("End", 2)],
+        toc_dests=["/XYZ 72 396 0", "/XYZ 72 396 0"],
+    ).replace(b"/MediaBox [0 0 612 792]", b"/MediaBox [0 0 612 792] /Rotate 90")
+    rotated_pdf.write_bytes(raw_rotated)
+    rotated_info = inspect_pdf(rotated_pdf)
+    assert [e.y_frac for e in rotated_info.toc] == [None, None]
+
+
+def test_toc_splits_mid_page_reflows_cross_page_sentence_and_preserves_headings() -> None:
+    info = PdfDocumentInfo(
+        page_count=5,
+        title="The Brothers Test",
+        author="F. Author",
+        toc=[
+            PdfTocEntry(level=0, page_index=1, title="Chapter 1 - Introduction"),
+            PdfTocEntry(level=0, page_index=2, title="Chapter 2 - So Be It! So Be It!"),
+            PdfTocEntry(level=0, page_index=3, title="BOOK II"),
+            PdfTocEntry(level=1, page_index=3, title="Chapter 3 - Elders"),
+            PdfTocEntry(level=1, page_index=4, title="The Return"),
+        ],
+        avg_chars_per_page=400.0,
+        recommended_mode="no_ocr",
+        page0_alnum_chars=5,
+    )
+
+    marker_doc = {
+        "children": [
+            _page_node(0, [_block("SectionHeader", "<h1>Title</h1>")]),
+            _page_node(
+                1,
+                [
+                    _block("SectionHeader", "<h2>Chapter 1</h2>"),
+                    _block("SectionHeader", "<h2>Introduction</h2>"),
+                    _block(
+                        "Text",
+                        "<p>She watched him climb over wattle fences to</p>",
+                    ),
+                ],
+            ),
+            _page_node(
+                2,
+                [
+                    _block("Text", "<p>spend the night in gardens.</p>"),
+                    _block("SectionHeader", "<h2>Chapter 2</h2>"),
+                    _block("SectionHeader", "<h2>So Be It! So Be It!</h2>"),
+                    _block("Text", '<p>"Elders!"</p>'),
+                    _block("Text", "<p>He felt deeply unfor-</p>"),
+                ],
+            ),
+            _page_node(
+                3,
+                [
+                    _block("Text", "<p>tunate about the mistake.</p>"),
+                    _block("SectionHeader", "<h1>BOOK II</h1>"),
+                    _block("SectionHeader", "<h2>Chapter 3</h2>"),
+                    _block("SectionHeader", "<h2>Elders</h2>"),
+                    _block("Text", "<p>Inside the cell.</p>"),
+                ],
+            ),
+            _page_node(
+                4,
+                [
+                    _block("Text", "<p>Closing thought of chapter three.</p>"),
+                    _block("SectionHeader", "<h2>Chapter 4</h2>"),
+                    _block("SectionHeader", "<h2>The Return</h2>"),
+                    _block("Text", "<p>He returned at dawn.</p>"),
+                ],
+            ),
+        ]
+    }
+
+    parsed = build_parsed_book_from_marker_json(
+        marker_doc,
+        info=info,
+        file_hash="karamazov-style-hash",
+        fallback_title="Fallback",
+    )
+    assert [ch.title for ch in parsed.chapters] == [
+        "Chapter 1 - Introduction",
+        "Chapter 2 - So Be It! So Be It!",
+        "Chapter 3 - Elders",
+        "The Return",
+    ]
+
+    ch1, ch2, ch3, ch4 = parsed.chapters
+    assert [(p.kind, p.text) for p in ch1.paragraphs] == [
+        ("h2", "Chapter 1"),
+        ("h2", "Introduction"),
+        ("p", "She watched him climb over wattle fences to spend the night in gardens."),
+    ]
+    assert [(p.kind, p.text) for p in ch2.paragraphs] == [
+        ("h2", "Chapter 2"),
+        ("h2", "So Be It! So Be It!"),
+        ("p", '"Elders!"'),
+        ("p", "He felt deeply unfortunate about the mistake."),
+    ]
+    assert [(p.kind, p.text) for p in ch3.paragraphs] == [
+        ("h1", "BOOK II"),
+        ("h2", "Chapter 3"),
+        ("h2", "Elders"),
+        ("p", "Inside the cell."),
+        ("p", "Closing thought of chapter three."),
+    ]
+    assert [(p.kind, p.text) for p in ch4.paragraphs] == [
+        ("h2", "Chapter 4"),
+        ("h2", "The Return"),
+        ("p", "He returned at dawn."),
+    ]
+
+
+def test_toc_splits_mid_page_via_y_frac_and_preserves_same_page_nested_prose() -> None:
+    info = PdfDocumentInfo(
+        page_count=5,
+        title="Textbook",
+        author="Dr. Reader",
+        toc=[
+            PdfTocEntry(level=0, page_index=1, title="1. Introduction", y_frac=0.10),
+            PdfTocEntry(level=1, page_index=1, title="1.1 Background", y_frac=0.55),
+            PdfTocEntry(level=0, page_index=2, title="Chapter III", y_frac=0.47),
+            PdfTocEntry(level=0, page_index=3, title="Epilogue", y_frac=0.50),
+            PdfTocEntry(level=0, page_index=4, title="Appendix", y_frac=0.96),
+        ],
+        avg_chars_per_page=500.0,
+        recommended_mode="no_ocr",
+        page0_alnum_chars=8,
+    )
+
+    marker_doc = {
+        "children": [
+            _page_node(0, [_block("SectionHeader", "<h1>Textbook</h1>")]),
+            _page_node(
+                1,
+                [
+                    _block(
+                        "SectionHeader",
+                        "<h1>1. Introduction</h1>",
+                        bbox=[72.0, 80.0, 300.0, 104.0],
+                    ),
+                    _block(
+                        "Text",
+                        "<p>Overview prose belonging strictly to Introduction.</p>",
+                        bbox=[72.0, 120.0, 500.0, 350.0],
+                    ),
+                    _block(
+                        "SectionHeader",
+                        "<h2>1.1 Background</h2>",
+                        bbox=[72.0, 430.0, 300.0, 460.0],
+                    ),
+                    _block(
+                        "Text",
+                        "<p>Detailed background text.</p>",
+                        bbox=[72.0, 470.0, 500.0, 560.0],
+                    ),
+                ],
+            ),
+            _page_node(
+                2,
+                [
+                    _block(
+                        "Text",
+                        "<p>More background finishing on page two.</p>",
+                        bbox=[72.0, 120.0, 500.0, 380.0],
+                    ),
+                    _block(
+                        "SectionHeader",
+                        "<h2>3.</h2>",
+                        bbox=[72.0, 396.0, 160.0, 428.0],
+                    ),
+                    _block(
+                        "Text",
+                        "<p>Text of section three.</p>",
+                        bbox=[72.0, 440.0, 500.0, 520.0],
+                    ),
+                ],
+            ),
+            _page_node(
+                3,
+                [
+                    _block(
+                        "Text",
+                        "<p>End of section three.</p>",
+                        bbox=[72.0, 120.0, 500.0, 240.0],
+                    ),
+                    _block(
+                        "Text",
+                        "<p>Untitled opening paragraph of epilogue.</p>",
+                        bbox=[72.0, 396.0, 500.0, 475.0],
+                    ),
+                ],
+            ),
+            _page_node(
+                4,
+                [
+                    _block(
+                        "Text",
+                        "<p>Top of page four content.</p>",
+                        bbox=[72.0, 120.0, 500.0, 240.0],
+                    ),
+                ],
+            ),
+        ]
+    }
+
+    parsed = build_parsed_book_from_marker_json(
+        marker_doc,
+        info=info,
+        file_hash="textbook-yfrac-hash",
+        fallback_title="Textbook",
+    )
+    assert [ch.title for ch in parsed.chapters] == [
+        "1. Introduction",
+        "1.1 Background",
+        "Chapter III",
+        "Epilogue",
+        "Appendix",
+    ]
+    assert [p.text for p in parsed.chapters[0].paragraphs] == [
+        "1. Introduction",
+        "Overview prose belonging strictly to Introduction.",
+    ]
+    assert [p.text for p in parsed.chapters[1].paragraphs] == [
+        "1.1 Background",
+        "Detailed background text.",
+        "More background finishing on page two.",
+    ]
+    assert [p.text for p in parsed.chapters[2].paragraphs] == [
+        "3.",
+        "Text of section three.",
+        "End of section three.",
+    ]
+    assert [p.text for p in parsed.chapters[3].paragraphs] == [
+        "Untitled opening paragraph of epilogue.",
+    ]
+    assert [p.text for p in parsed.chapters[4].paragraphs] == [
+        "Top of page four content.",
+    ]
+
+
+def test_margin_noise_preserves_numbered_chapter_headings_while_stripping_running_headers() -> None:
+    pages = [
+        _page_node(0, [_block("SectionHeader", "<h1>THE NOVEL TITLE</h1>")]),
+        _page_node(
+            1,
+            [
+                _block("SectionHeader", "<h2>Chapter 1</h2>", bbox=[72.0, 70.0, 220.0, 95.0]),
+                _block(
+                    "Text",
+                    "<p>Chapter 1 was only the beginning.</p>",
+                    bbox=[72.0, 100.0, 500.0, 140.0],
+                ),
+            ],
+        ),
+        _page_node(
+            2,
+            [
+                _block("Text", "<p>THE NOVEL TITLE</p>", bbox=[180.0, 30.0, 420.0, 50.0]),
+                _block(
+                    "SectionHeader",
+                    "<h2>THE NOVEL TITLE 3</h2>",
+                    bbox=[180.0, 745.0, 420.0, 765.0],
+                ),
+                _block("Text", "<p>Still in chapter one.</p>"),
+            ],
+        ),
+        _page_node(
+            3,
+            [
+                _block("SectionHeader", "<h2>Chapter 2</h2>", bbox=[72.0, 70.0, 220.0, 95.0]),
+                _block(
+                    "SectionHeader",
+                    "<h2>THE NOVEL TITLE 4</h2>",
+                    bbox=[180.0, 745.0, 420.0, 765.0],
+                ),
+                _block("Text", "<p>Opening of chapter two.</p>"),
+            ],
+        ),
+        _page_node(
+            4,
+            [
+                _block("Text", "<p>THE NOVEL TITLE</p>", bbox=[180.0, 30.0, 420.0, 50.0]),
+                _block("Text", "<p>CHAPTER 2</p>", bbox=[220.0, 750.0, 380.0, 770.0]),
+                _block(
+                    "SectionHeader",
+                    "<h2>THE NOVEL TITLE 5</h2>",
+                    bbox=[180.0, 745.0, 420.0, 765.0],
+                ),
+                _block("Text", "<p>Middle of chapter two.</p>"),
+            ],
+        ),
+        _page_node(
+            5,
+            [
+                _block("SectionHeader", "<h2>Chapter 3</h2>", bbox=[72.0, 70.0, 220.0, 95.0]),
+                _block("Text", "<p>CHAPTER 2</p>", bbox=[220.0, 750.0, 380.0, 770.0]),
+                _block("Text", "<p>Opening of chapter three.</p>"),
+            ],
+        ),
+        _page_node(
+            6,
+            [
+                _block("Text", "<p>THE NOVEL TITLE</p>", bbox=[180.0, 30.0, 420.0, 50.0]),
+                _block("Text", "<p>CHAPTER 2</p>", bbox=[220.0, 750.0, 380.0, 770.0]),
+                _block(
+                    "Text",
+                    "<p>End of sixth page. THE NOVEL TITLE 7</p>",
+                    bbox=[72.0, 685.0, 500.0, 765.0],
+                ),
+            ],
+        ),
+        _page_node(
+            7,
+            [
+                _block("SectionHeader", "<h2>Chapter 4</h2>", bbox=[72.0, 70.0, 220.0, 95.0]),
+                _block("Text", "<p>Opening of chapter four.</p>"),
+            ],
+        ),
+        _page_node(
+            8,
+            [
+                _block("Text", "<p>THE NOVEL TITLE</p>", bbox=[180.0, 30.0, 420.0, 50.0]),
+                _block("Text", "<p>Closing of chapter four.</p>"),
+            ],
+        ),
+        _page_node(9, [_block("Text", "<p>Final words.</p>")]),
+    ]
+    marker_doc = {"children": pages}
+
+    info_with_toc = PdfDocumentInfo(
+        page_count=10,
+        title="The Novel Title",
+        author="Novelist",
+        toc=[
+            PdfTocEntry(level=0, page_index=1, title="Chapter 1"),
+            PdfTocEntry(level=0, page_index=3, title="Chapter 2"),
+            PdfTocEntry(level=0, page_index=5, title="Chapter 3"),
+            PdfTocEntry(level=0, page_index=7, title="Chapter 4"),
+        ],
+        avg_chars_per_page=400.0,
+        recommended_mode="no_ocr",
+        page0_alnum_chars=15,
+    )
+    parsed_with_toc = build_parsed_book_from_marker_json(
+        marker_doc,
+        info=info_with_toc,
+        file_hash="margin-toc-hash",
+        fallback_title="The Novel Title",
+    )
+    assert [ch.title for ch in parsed_with_toc.chapters] == [
+        "Chapter 1",
+        "Chapter 2",
+        "Chapter 3",
+        "Chapter 4",
+    ]
+    all_texts_toc = [p.text for ch in parsed_with_toc.chapters for p in ch.paragraphs]
+    assert "Chapter 1" in all_texts_toc
+    assert "Chapter 2" in all_texts_toc
+    assert "Chapter 3" in all_texts_toc
+    assert "Chapter 4" in all_texts_toc
+    assert "Chapter 1 was only the beginning." in all_texts_toc
+    assert "End of sixth page." in all_texts_toc
+    assert "THE NOVEL TITLE" not in all_texts_toc
+    assert "CHAPTER 2" not in all_texts_toc
+    assert not any("THE NOVEL TITLE" in t for t in all_texts_toc)
+
+    info_no_toc = PdfDocumentInfo(
+        page_count=10,
+        title="The Novel Title",
+        author="Novelist",
+        toc=[],
+        avg_chars_per_page=400.0,
+        recommended_mode="no_ocr",
+        page0_alnum_chars=15,
+    )
+    parsed_no_toc = build_parsed_book_from_marker_json(
+        marker_doc,
+        info=info_no_toc,
+        file_hash="margin-notoc-hash",
+        fallback_title="The Novel Title",
+    )
+    assert [ch.title for ch in parsed_no_toc.chapters] == [
+        "Chapter 1",
+        "Chapter 2",
+        "Chapter 3",
+        "Chapter 4",
+    ]
+    all_texts_no_toc = [p.text for ch in parsed_no_toc.chapters for p in ch.paragraphs]
+    assert "Chapter 1 was only the beginning." in all_texts_no_toc
+    assert "End of sixth page." in all_texts_no_toc
+    assert "CHAPTER 2" not in all_texts_no_toc
+    assert not any("THE NOVEL TITLE" in t for t in all_texts_no_toc)
+
+
+def test_pdf_worker_resolves_bounded_pdftext_workers() -> None:
+    from marker.config.parser import ConfigParser
+
+    assert resolve_pdftext_workers(1) == 1
+    assert resolve_pdftext_workers(2) == 1
+    assert resolve_pdftext_workers(4) == 2
+    assert resolve_pdftext_workers(8) == 4
+    assert resolve_pdftext_workers(16) == 4
+    assert resolve_pdftext_workers(0) == 1
+
+    cfg = ConfigParser(
+        {
+            "mode": "no_ocr",
+            "disable_multiprocessing": False,
+            "pdftext_workers": 4,
+            "output_format": "json",
+        }
+    ).generate_config_dict()
+    assert cfg["pdftext_workers"] == 4
+
+
 

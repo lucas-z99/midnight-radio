@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
+import math
 import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from midnight_radio.chunker.normalize import is_playable
@@ -38,10 +42,17 @@ _DIGITAL_PAGE_MIN_CHARS = 80.0
 _COVER_MAX_NATIVE_ALNUM = 400
 _COVER_IMAGE_MAX_DIM = 640
 _DEFAULT_PAGE_HEIGHT = 792.0
+_DEST_Y_FRAC_MIN = 0.02
+_DEST_Y_FRAC_MAX = 0.98
 
 _PAGE_ID_RE = re.compile(r"/page/(\d+)/")
 _WHITESPACE_RE = re.compile(r"\s+")
 _DIGIT_RUN_RE = re.compile(r"\d+")
+_TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_BARE_STRUCTURAL_LABEL_RE = re.compile(
+    r"^(?:chapter|book|part|section|poem|essay|letter|act|scene|canto|appendix)\s+\d+$",
+    re.IGNORECASE,
+)
 _MARKDOWN_BOLD_RE = re.compile(r"\*\*(\S(?:.*?\S)?)\*\*")
 _MARKDOWN_ITALIC_RE = re.compile(r"(?<!\*)\*(\S(?:[^*\n]*?\S)?)\*(?!\*)")
 _TRAILING_HYPHEN_WORD_RE = re.compile(r"([A-Za-z]{2,})-$")
@@ -163,6 +174,7 @@ class PdfTocEntry:
     level: int
     page_index: int
     title: str
+    y_frac: float | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +212,79 @@ class _WorkingParagraph:
 
 def _collapse_ws(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _tokenize_title(text: str) -> tuple[str, ...]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return tuple(_TITLE_TOKEN_RE.findall(normalized))
+
+
+def _extract_dest_y_frac(
+    doc: Any,
+    dest: Any,
+    page_idx: int,
+    page_box_cache: dict[int, tuple[float, float, int] | None],
+) -> float | None:
+    """Return top-down vertical page fraction ``(0..1)`` for a PDF outline destination."""
+    try:
+        mode, pos = dest.get_view()
+    except Exception:
+        return None
+
+    pdf_y: float | None = None
+    try:
+        if mode == pdfium_c.PDFDEST_VIEW_XYZ:
+            has_x = ctypes.c_int()
+            has_y = ctypes.c_int()
+            has_z = ctypes.c_int()
+            x = pdfium_c.FS_FLOAT()
+            y = pdfium_c.FS_FLOAT()
+            z = pdfium_c.FS_FLOAT()
+            ok = pdfium_c.FPDFDest_GetLocationInPage(
+                dest,
+                has_x,
+                has_y,
+                has_z,
+                x,
+                y,
+                z,
+            )
+            if ok and has_y.value:
+                pdf_y = float(y.value)
+        elif mode in (pdfium_c.PDFDEST_VIEW_FITH, pdfium_c.PDFDEST_VIEW_FITBH) and len(pos) >= 1:
+            pdf_y = float(pos[0])
+        elif mode == pdfium_c.PDFDEST_VIEW_FITR and len(pos) >= 4:
+            pdf_y = float(pos[3])
+    except Exception:
+        return None
+
+    if pdf_y is None or not math.isfinite(pdf_y):
+        return None
+
+    if page_idx not in page_box_cache:
+        page: Any = None
+        try:
+            page = doc[page_idx]
+            rotation = int(page.get_rotation() or 0)
+            _left, bottom, _right, top = page.get_bbox()
+            page_box_cache[page_idx] = (float(bottom), float(top), rotation)
+        except Exception:
+            page_box_cache[page_idx] = None
+        finally:
+            if page is not None:
+                page.close()
+
+    box = page_box_cache[page_idx]
+    if box is None:
+        return None
+    bottom, top, rotation = box
+    if rotation % 360 != 0 or top <= bottom:
+        return None
+
+    y_frac = (top - pdf_y) / (top - bottom)
+    if y_frac <= _DEST_Y_FRAC_MIN or y_frac >= _DEST_Y_FRAC_MAX:
+        return None
+    return round(y_frac, 4)
 
 
 def sanitize_pdf_metadata_title(raw_title: str | None) -> str | None:
@@ -287,6 +372,7 @@ def inspect_pdf(path: Path) -> PdfDocumentInfo:
 
         toc: list[PdfTocEntry] = []
         try:
+            page_box_cache: dict[int, tuple[float, float, int] | None] = {}
             for item in doc.get_toc():
                 dest = item.get_dest()
                 page_idx = dest.get_index() if dest is not None else None
@@ -297,11 +383,13 @@ def inspect_pdf(path: Path) -> PdfDocumentInfo:
                     and 0 <= page_idx < page_count
                     and item_title
                 ):
+                    y_frac = _extract_dest_y_frac(doc, dest, page_idx, page_box_cache)
                     toc.append(
                         PdfTocEntry(
                             level=level,
                             page_index=page_idx,
                             title=item_title,
+                            y_frac=y_frac,
                         )
                     )
         except Exception:
@@ -505,8 +593,58 @@ def _extract_plain_text_from_html(
     return kind, cleaned, has_continuation
 
 
-def _normalize_margin_template(text: str) -> str:
-    return _DIGIT_RUN_RE.sub("#", _collapse_ws(text).lower())
+def _margin_zone(blk: _ExtractedBlock) -> str | None:
+    if blk.bbox is not None:
+        if blk.bbox[1] < 0.14 * blk.page_height:
+            return "top"
+        if blk.bbox[3] > 0.86 * blk.page_height:
+            return "bottom"
+    if blk.block_type == "PageHeader":
+        return "top"
+    if blk.block_type == "PageFooter":
+        return "bottom"
+    return None
+
+
+def _is_in_margin(blk: _ExtractedBlock) -> bool:
+    return _margin_zone(blk) is not None
+
+
+def _matches_page_toc(
+    blk: _ExtractedBlock,
+    toc_tokens_by_page: Mapping[int, Sequence[tuple[str, ...]]],
+) -> bool:
+    if blk.block_type in _HEADER_FOOTER_TYPES:
+        return False
+    page_tocs = toc_tokens_by_page.get(blk.page_index)
+    if not page_tocs:
+        return False
+    blk_toks = _tokenize_title(blk.text)
+    if not blk_toks:
+        return False
+    for toc_toks in page_tocs:
+        if blk_toks == toc_toks:
+            return True
+        if blk.kind in HEADING_KINDS and (
+            toc_toks[: len(blk_toks)] == blk_toks
+            or toc_toks[-len(blk_toks) :] == blk_toks
+        ):
+            return True
+    return False
+
+
+def _compile_exact_phrase_regex(phrase: str) -> re.Pattern[str]:
+    words = phrase.split()
+    return re.compile(r"\s+".join(re.escape(word) for word in words), re.IGNORECASE)
+
+
+def _mask_single_digit_run(text: str, run_index: int) -> str:
+    normalized = _collapse_ws(text).lower()
+    matches = list(_DIGIT_RUN_RE.finditer(normalized))
+    if not (0 <= run_index < len(matches)):
+        return normalized
+    match = matches[run_index]
+    return f"{normalized[: match.start()]}#{normalized[match.end() :]}"
 
 
 def _ends_with_terminal_punct(text: str) -> bool:
@@ -576,76 +714,137 @@ def _filter_margin_noise(
     blocks: list[_ExtractedBlock],
     *,
     page_count: int,
+    toc: Sequence[PdfTocEntry] = (),
 ) -> list[_ExtractedBlock]:
-    template_pages: dict[str, set[int]] = {}
+    toc_tokens_by_page: dict[int, list[tuple[str, ...]]] = {}
+    for entry in toc:
+        toks = _tokenize_title(entry.title)
+        if toks:
+            toc_tokens_by_page.setdefault(entry.page_index, []).append(toks)
+
+    exact_margin_pages: dict[tuple[str, str], set[int]] = {}
+    page_tracking_pages: dict[tuple[str, int], set[int]] = {}
     for blk in blocks:
-        if len(blk.text) <= 120:
-            tmpl = _normalize_margin_template(blk.text)
-            if tmpl:
-                template_pages.setdefault(tmpl, set()).add(blk.page_index)
+        zone = _margin_zone(blk)
+        if zone is None:
+            continue
+        if len(blk.text) > 120 or _STANDALONE_PAGE_NUM_RE.fullmatch(blk.text):
+            continue
+        if _matches_page_toc(blk, toc_tokens_by_page):
+            continue
+
+        exact_key = _collapse_ws(blk.text).lower()
+        if not exact_key:
+            continue
+        exact_margin_pages.setdefault((zone, exact_key), set()).add(blk.page_index)
+
+        is_hf_type = blk.block_type in _HEADER_FOOTER_TYPES
+        in_extreme_margin = (
+            blk.bbox is not None
+            and (blk.bbox[1] < 0.08 * blk.page_height or blk.bbox[3] > 0.92 * blk.page_height)
+        )
+        if _BARE_STRUCTURAL_LABEL_RE.fullmatch(blk.text) and not (
+            is_hf_type or in_extreme_margin
+        ):
+            continue
+
+        for pos, match in enumerate(_DIGIT_RUN_RE.finditer(exact_key)):
+            val = int(match.group(0))
+            offset = val - blk.page_index
+            masked = _mask_single_digit_run(exact_key, pos)
+            page_tracking_pages.setdefault((masked, offset), set()).add(blk.page_index)
 
     min_repeat_pages = 2 if page_count <= 6 else 3
-    confirmed_repeated_templates: set[str] = set()
+    confirmed_exact_headers = {
+        key for key, pages in exact_margin_pages.items() if len(pages) >= min_repeat_pages
+    }
+    confirmed_tracking_templates = {
+        tmpl
+        for (tmpl, _offset), pages in page_tracking_pages.items()
+        if len(pages) >= min_repeat_pages
+    }
     kept: list[_ExtractedBlock] = []
 
     for idx, blk in enumerate(blocks):
-        y0 = blk.bbox[1] if blk.bbox is not None else blk.page_height * 0.5
-        y1 = blk.bbox[3] if blk.bbox is not None else blk.page_height * 0.5
-        is_hf_type = blk.block_type in _HEADER_FOOTER_TYPES
-        in_margin = (
-            is_hf_type
-            or y0 < 0.14 * blk.page_height
-            or y1 > 0.86 * blk.page_height
-        )
-        if not in_margin:
+        zone = _margin_zone(blk)
+        if zone is None:
             kept.append(blk)
             continue
 
         if _STANDALONE_PAGE_NUM_RE.fullmatch(blk.text):
             continue
 
-        tmpl = _normalize_margin_template(blk.text)
-        if (
-            len(blk.text) <= 120
-            and tmpl
-            and len(template_pages.get(tmpl, ())) >= min_repeat_pages
-        ):
-            if len(tmpl) >= 4 and any(ch.isalpha() for ch in tmpl):
-                confirmed_repeated_templates.add(tmpl)
+        if _matches_page_toc(blk, toc_tokens_by_page):
+            kept.append(blk)
             continue
 
+        if len(blk.text) <= 120:
+            exact_key = _collapse_ws(blk.text).lower()
+            if (zone, exact_key) in confirmed_exact_headers:
+                continue
+            digit_runs = list(_DIGIT_RUN_RE.finditer(exact_key))
+            if any(
+                _mask_single_digit_run(exact_key, pos) in confirmed_tracking_templates
+                for pos in range(len(digit_runs))
+            ):
+                continue
+
+        is_hf_type = blk.block_type in _HEADER_FOOTER_TYPES
         next_blk = blocks[idx + 1] if idx + 1 < len(blocks) else None
         if is_hf_type and len(blk.text) <= 80 and not _looks_like_body_continuation(blk, next_blk):
             continue
 
         kept.append(blk)
 
-    if not confirmed_repeated_templates:
+    affix_candidates: list[tuple[str, str, str]] = []
+    for tmpl in confirmed_tracking_templates:
+        if len(tmpl) >= 4 and any(ch.isalpha() for ch in tmpl):
+            affix_candidates.append(("both", tmpl, _compile_template_regex(tmpl).pattern))
+    for zone, exact in confirmed_exact_headers:
+        if len(exact) >= 4 and any(ch.isalpha() for ch in exact):
+            affix_candidates.append((zone, exact, _compile_exact_phrase_regex(exact).pattern))
+
+    if not affix_candidates:
         return kept
 
-    affix_patterns: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
-    for tmpl in sorted(confirmed_repeated_templates, key=len, reverse=True):
-        base_pat = _compile_template_regex(tmpl).pattern
-        affix_patterns.append(
-            (
-                re.compile(rf"^(?:{base_pat})\s+", re.IGNORECASE),
-                re.compile(rf"\s+(?:{base_pat})$", re.IGNORECASE),
-            )
+    top_affix_patterns: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+    bottom_affix_patterns: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+    seen_pats: set[tuple[str, str]] = set()
+    for zone, _raw, base_pat in sorted(
+        affix_candidates, key=lambda item: len(item[1]), reverse=True
+    ):
+        if (zone, base_pat) in seen_pats:
+            continue
+        seen_pats.add((zone, base_pat))
+        pair = (
+            re.compile(rf"^(?:{base_pat})\s+", re.IGNORECASE),
+            re.compile(rf"\s+(?:{base_pat})$", re.IGNORECASE),
         )
+        if zone in ("both", "top"):
+            top_affix_patterns.append(pair)
+        if zone in ("both", "bottom"):
+            bottom_affix_patterns.append(pair)
 
     cleaned_kept: list[_ExtractedBlock] = []
     for blk in kept:
-        if blk.bbox is None:
+        if blk.bbox is None or _matches_page_toc(blk, toc_tokens_by_page):
             cleaned_kept.append(blk)
             continue
         y0 = blk.bbox[1]
         y1 = blk.bbox[3]
-        touches_margin = y0 < 0.14 * blk.page_height or y1 > 0.86 * blk.page_height
-        if not touches_margin:
+        touches_top = y0 < 0.14 * blk.page_height
+        touches_bottom = y1 > 0.86 * blk.page_height
+        if not (touches_top or touches_bottom):
             cleaned_kept.append(blk)
             continue
 
-        stripped = _strip_margin_affixes(blk.text, affix_patterns)
+        active_patterns: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+        if touches_top:
+            active_patterns.extend(top_affix_patterns)
+        if touches_bottom:
+            active_patterns.extend(bottom_affix_patterns)
+
+        stripped = _strip_margin_affixes(blk.text, active_patterns)
         if not stripped:
             continue
         if stripped != blk.text:
@@ -737,11 +936,318 @@ def _join_paragraphs(blocks: Sequence[_ExtractedBlock]) -> list[Paragraph]:
     return reflow_paragraphs(as_paragraphs)
 
 
+@dataclass(frozen=True)
+class _ResolvedTocStart:
+    entry: PdfTocEntry
+    block_index: int
+    matched_span: tuple[int, int] | None
+    was_explicit_match: bool
+
+
+def _block_y_frac_span(blk: _ExtractedBlock) -> tuple[float, float] | None:
+    if blk.bbox is None or blk.page_height <= 0:
+        return None
+    top = max(0.0, min(1.0, blk.bbox[1] / blk.page_height))
+    bottom = max(top, min(1.0, blk.bbox[3] / blk.page_height))
+    return (top, bottom)
+
+
+def _distance_to_y(blk: _ExtractedBlock, target_y: float | None) -> float:
+    if target_y is None:
+        return 0.0
+    span = _block_y_frac_span(blk)
+    if span is None:
+        return 1.0
+    top, bottom = span
+    if top <= target_y <= bottom:
+        return 0.0
+    return min(abs(top - target_y), abs(bottom - target_y))
+
+
+def _is_eligible_single_body_match(
+    blk: _ExtractedBlock,
+    entry: PdfTocEntry,
+    toc_tokens: tuple[str, ...],
+) -> bool:
+    if len(toc_tokens) >= 2:
+        return True
+    if entry.y_frac is not None and _distance_to_y(blk, entry.y_frac) <= 0.06:
+        return True
+    stripped = blk.text.strip()
+    quote_chars = (*_DIALOGUE_QUOTES, "'", "\u2018", "\u2019")
+    if not stripped or (stripped[0] not in quote_chars and stripped[-1] not in quote_chars):
+        return True
+    return any(ch in entry.title for ch in quote_chars)
+
+
+def _match_tier1_exact(
+    entry: PdfTocEntry,
+    toc_tokens: tuple[str, ...],
+    search_indices: Sequence[int],
+    *,
+    blocks: Sequence[_ExtractedBlock],
+    block_tokens: Sequence[tuple[str, ...]],
+) -> _ResolvedTocStart | None:
+    if not toc_tokens:
+        return None
+
+    best_rank: tuple[int, bool, float, int] | None = None
+    best_span: tuple[int, int] | None = None
+
+    for pos, start_idx in enumerate(search_indices):
+        if blocks[start_idx].block_type in _HEADER_FOOTER_TYPES:
+            continue
+        for span_len in (1, 2, 3):
+            if pos + span_len > len(search_indices):
+                break
+            contiguous = True
+            for k in range(span_len):
+                idx_k = search_indices[pos + k]
+                if (
+                    idx_k != start_idx + k
+                    or blocks[idx_k].block_type in _HEADER_FOOTER_TYPES
+                    or not block_tokens[idx_k]
+                ):
+                    contiguous = False
+                    break
+            if not contiguous:
+                break
+
+            combined = tuple(
+                tok for k in range(span_len) for tok in block_tokens[start_idx + k]
+            )
+            if combined != toc_tokens:
+                continue
+
+            if (
+                span_len == 1
+                and blocks[start_idx].kind not in HEADING_KINDS
+                and not _is_eligible_single_body_match(
+                    blocks[start_idx],
+                    entry,
+                    toc_tokens,
+                )
+            ):
+                continue
+
+            is_heading = any(
+                blocks[start_idx + k].kind in HEADING_KINDS for k in range(span_len)
+            )
+            y_dist = _distance_to_y(blocks[start_idx], entry.y_frac)
+            if entry.y_frac is not None:
+                rank = (0 if y_dist <= 0.08 else 1, not is_heading, round(y_dist, 4), start_idx)
+            else:
+                rank = (0, not is_heading, 0.0, start_idx)
+
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_span = (start_idx, start_idx + span_len)
+
+    if best_span is None:
+        return None
+    return _ResolvedTocStart(
+        entry=entry,
+        block_index=best_span[0],
+        matched_span=best_span,
+        was_explicit_match=True,
+    )
+
+
+def _match_tier2_heading(
+    entry: PdfTocEntry,
+    toc_tokens: tuple[str, ...],
+    search_indices: Sequence[int],
+    *,
+    blocks: Sequence[_ExtractedBlock],
+    block_tokens: Sequence[tuple[str, ...]],
+) -> _ResolvedTocStart | None:
+    if not toc_tokens:
+        return None
+
+    best_rank: tuple[float, int, int] | None = None
+    best_idx: int | None = None
+
+    for i in search_indices:
+        blk = blocks[i]
+        if blk.block_type in _HEADER_FOOTER_TYPES or blk.kind not in HEADING_KINDS:
+            continue
+        bt = block_tokens[i]
+        if not bt:
+            continue
+
+        if len(bt) < len(toc_tokens):
+            if not (len(bt) >= 2 or len(bt[0]) >= 4):
+                continue
+            if toc_tokens[-len(bt) :] != bt and toc_tokens[: len(bt)] != bt:
+                continue
+            overlap_len = len(bt)
+        elif len(toc_tokens) < len(bt):
+            if not (len(toc_tokens) >= 2 or len(toc_tokens[0]) >= 4):
+                continue
+            if bt[-len(toc_tokens) :] != toc_tokens and bt[: len(toc_tokens)] != toc_tokens:
+                continue
+            overlap_len = len(toc_tokens)
+        else:
+            continue
+
+        y_dist = _distance_to_y(blk, entry.y_frac)
+        if entry.y_frac is not None and y_dist > 0.25:
+            continue
+
+        rank = (round(y_dist, 4) if entry.y_frac is not None else 0.0, -overlap_len, i)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_idx = i
+
+    if best_idx is None:
+        return None
+    return _ResolvedTocStart(
+        entry=entry,
+        block_index=best_idx,
+        matched_span=None,
+        was_explicit_match=True,
+    )
+
+
+def _match_tier3_y_frac(
+    entry: PdfTocEntry,
+    y_search_indices: Sequence[int],
+    *,
+    blocks: Sequence[_ExtractedBlock],
+    min_idx: int,
+    same_page_next: int | None,
+) -> _ResolvedTocStart | None:
+    y_frac = entry.y_frac
+    if y_frac is None or not (_DEST_Y_FRAC_MIN < y_frac < _DEST_Y_FRAC_MAX):
+        return None
+
+    for pos, i in enumerate(y_search_indices):
+        span = _block_y_frac_span(blocks[i])
+        if span is None:
+            continue
+        top, bottom = span
+        if bottom >= y_frac - 0.015:
+            chosen = i
+            height = max(bottom - top, 0.0)
+            barely_grazed_bottom = (
+                top < y_frac - 0.015
+                and (
+                    (blocks[i].kind not in HEADING_KINDS and (bottom - y_frac) < 0.025)
+                    or (height > 0.08 and (bottom - y_frac) < 0.25 * height)
+                )
+            )
+            if barely_grazed_bottom and pos + 1 < len(y_search_indices):
+                next_i = y_search_indices[pos + 1]
+                next_span = _block_y_frac_span(blocks[next_i])
+                if next_span is not None and (
+                    next_span[0] <= y_frac + 0.06
+                    or (blocks[next_i].kind in HEADING_KINDS and next_span[0] <= y_frac + 0.08)
+                ):
+                    chosen = next_i
+            if same_page_next is not None and chosen < same_page_next:
+                return _ResolvedTocStart(entry, min_idx, None, True)
+            return _ResolvedTocStart(entry, chosen, None, True)
+
+    return None
+
+
+def _resolve_toc_start_on_page(
+    entry: PdfTocEntry,
+    *,
+    blocks: Sequence[_ExtractedBlock],
+    block_tokens: Sequence[tuple[str, ...]],
+    indices_by_page: Mapping[int, Sequence[int]],
+    prev_resolved: _ResolvedTocStart | None,
+) -> _ResolvedTocStart:
+    same_page_prev = (
+        prev_resolved is not None and prev_resolved.entry.page_index == entry.page_index
+    )
+    min_idx = prev_resolved.block_index if prev_resolved is not None else 0
+    all_page_indices = [
+        i for i in indices_by_page.get(entry.page_index, ()) if i >= min_idx
+    ]
+
+    if not all_page_indices:
+        if same_page_prev and prev_resolved is not None:
+            return _ResolvedTocStart(entry, prev_resolved.block_index, None, False)
+        fallback_idx = next(
+            (
+                i
+                for i in range(min_idx, len(blocks))
+                if blocks[i].page_index >= entry.page_index
+            ),
+            len(blocks),
+        )
+        return _ResolvedTocStart(entry, fallback_idx, None, False)
+
+    toc_tokens = _tokenize_title(entry.title)
+    same_page_next: int | None = None
+    if same_page_prev and prev_resolved is not None and prev_resolved.was_explicit_match:
+        same_page_next = (
+            prev_resolved.matched_span[1]
+            if prev_resolved.matched_span is not None
+            else prev_resolved.block_index + 1
+        )
+        search_indices = [i for i in all_page_indices if i >= same_page_next]
+    else:
+        search_indices = all_page_indices
+
+    if search_indices:
+        match = _match_tier1_exact(
+            entry,
+            toc_tokens,
+            search_indices,
+            blocks=blocks,
+            block_tokens=block_tokens,
+        ) or _match_tier2_heading(
+            entry,
+            toc_tokens,
+            search_indices,
+            blocks=blocks,
+            block_tokens=block_tokens,
+        )
+        if match is not None:
+            return match
+
+    if same_page_next is not None:
+        same_block_indices = [i for i in all_page_indices if i < same_page_next]
+        if same_block_indices:
+            same_match = _match_tier1_exact(
+                entry,
+                toc_tokens,
+                same_block_indices,
+                blocks=blocks,
+                block_tokens=block_tokens,
+            ) or _match_tier2_heading(
+                entry,
+                toc_tokens,
+                same_block_indices,
+                blocks=blocks,
+                block_tokens=block_tokens,
+            )
+            if same_match is not None:
+                return same_match
+
+    tier3 = _match_tier3_y_frac(
+        entry,
+        all_page_indices,
+        blocks=blocks,
+        min_idx=min_idx,
+        same_page_next=same_page_next,
+    )
+    if tier3 is not None:
+        return tier3
+
+    if same_page_prev and prev_resolved is not None:
+        return _ResolvedTocStart(entry, prev_resolved.block_index, None, False)
+    return _ResolvedTocStart(entry, all_page_indices[0], None, False)
+
+
 def _select_toc_chapter_starts(
     toc: Sequence[PdfTocEntry],
     *,
     page_count: int,
-) -> list[tuple[int, str]] | None:
+) -> list[PdfTocEntry] | None:
     playable = [entry for entry in toc if is_playable(entry.title)]
     if len(playable) < 2:
         return None
@@ -754,45 +1260,122 @@ def _select_toc_chapter_starts(
     if len(non_ignored) >= 2:
         playable = non_ignored
 
-    by_page: dict[int, PdfTocEntry] = {}
-    for entry in playable:
-        existing = by_page.get(entry.page_index)
-        if existing is None or entry.level >= existing.level:
-            by_page[entry.page_index] = entry
-
-    collapsed = sorted(by_page.values(), key=lambda item: item.page_index)
-    if len(collapsed) < 2:
+    unique_pages = {entry.page_index for entry in playable}
+    if len(unique_pages) < 2:
         return None
-    min_page = min(entry.page_index for entry in collapsed)
-    max_page = max(entry.page_index for entry in collapsed)
+    min_page = min(unique_pages)
+    max_page = max(unique_pages)
     if max_page < 2:
         return None
     if page_count > 6 and (
         max_page < 3 or (max_page - min_page) < max(2, int(page_count * 0.15))
     ):
         return None
-    return [(entry.page_index, entry.title) for entry in collapsed]
+    return sorted(playable, key=lambda item: item.page_index)
 
 
 def _split_chapters_by_toc(
     blocks: Sequence[_ExtractedBlock],
-    toc_starts: Sequence[tuple[int, str]],
+    toc_entries: Sequence[PdfTocEntry],
     *,
     book_title: str,
 ) -> list[tuple[str, list[_ExtractedBlock]]]:
-    first_start = toc_starts[0][0]
-    front_blocks = [blk for blk in blocks if blk.page_index < first_start]
+    block_tokens = [_tokenize_title(blk.text) for blk in blocks]
+    indices_by_page: dict[int, list[int]] = {}
+    for idx, blk in enumerate(blocks):
+        indices_by_page.setdefault(blk.page_index, []).append(idx)
+
+    resolved: list[_ResolvedTocStart] = []
+    for entry in toc_entries:
+        prev_resolved = resolved[-1] if resolved else None
+        resolved.append(
+            _resolve_toc_start_on_page(
+                entry,
+                blocks=blocks,
+                block_tokens=block_tokens,
+                indices_by_page=indices_by_page,
+                prev_resolved=prev_resolved,
+            )
+        )
+
+    working_blocks = list(blocks)
+    promoted_indices: set[int] = set()
+    for item in resolved:
+        if item.matched_span is not None:
+            for k in range(item.matched_span[0], item.matched_span[1]):
+                if working_blocks[k].kind == "p":
+                    promoted_indices.add(k)
+    for k in promoted_indices:
+        blk = working_blocks[k]
+        working_blocks[k] = _ExtractedBlock(
+            page_index=blk.page_index,
+            page_height=blk.page_height,
+            block_type=blk.block_type,
+            bbox=blk.bbox,
+            kind="h2",
+            text=blk.text,
+            has_continuation=blk.has_continuation,
+        )
+
+    collapsed: list[_ResolvedTocStart] = []
+    for item in resolved:
+        if not collapsed:
+            collapsed.append(item)
+            continue
+        prev = collapsed[-1]
+        if item.block_index <= prev.block_index:
+            if item.entry.level >= prev.entry.level:
+                collapsed[-1] = _ResolvedTocStart(
+                    entry=item.entry,
+                    block_index=prev.block_index,
+                    matched_span=item.matched_span,
+                    was_explicit_match=item.was_explicit_match,
+                )
+            continue
+        if (
+            prev.entry.page_index == item.entry.page_index
+            and prev.entry.level < item.entry.level
+            and not any(
+                working_blocks[k].kind not in HEADING_KINDS
+                for k in range(prev.block_index, item.block_index)
+            )
+        ):
+            collapsed[-1] = _ResolvedTocStart(
+                entry=item.entry,
+                block_index=prev.block_index,
+                matched_span=item.matched_span,
+                was_explicit_match=prev.was_explicit_match or item.was_explicit_match,
+            )
+            continue
+        collapsed.append(item)
+
+    walked: list[_ResolvedTocStart] = []
+    for pos, item in enumerate(collapsed):
+        floor_idx = (walked[pos - 1].block_index + 1) if pos > 0 else 0
+        idx = item.block_index
+        while (
+            idx > floor_idx
+            and idx > 0
+            and working_blocks[idx - 1].page_index == item.entry.page_index
+            and working_blocks[idx - 1].kind in HEADING_KINDS
+        ):
+            idx -= 1
+        walked.append(
+            _ResolvedTocStart(
+                entry=item.entry,
+                block_index=idx,
+                matched_span=item.matched_span,
+                was_explicit_match=item.was_explicit_match,
+            )
+        )
+
+    first_start_idx = walked[0].block_index
+    front_blocks = working_blocks[:first_start_idx]
 
     buckets: list[tuple[str, list[_ExtractedBlock]]] = []
-    for idx, (start_page, title) in enumerate(toc_starts):
-        end_page = toc_starts[idx + 1][0] if idx + 1 < len(toc_starts) else None
-        chapter_blocks = [
-            blk
-            for blk in blocks
-            if blk.page_index >= start_page
-            and (end_page is None or blk.page_index < end_page)
-        ]
-        buckets.append((title, chapter_blocks))
+    for idx, item in enumerate(walked):
+        end_idx = walked[idx + 1].block_index if idx + 1 < len(walked) else len(working_blocks)
+        buckets.append((item.entry.title, working_blocks[item.block_index : end_idx]))
 
     if front_blocks:
         front_chars = sum(len(blk.text) for blk in front_blocks if is_playable(blk.text))
@@ -963,7 +1546,7 @@ def build_parsed_book_from_marker_json(
         if page0_blocks and other_blocks and page0_is_low_text:
             extracted = other_blocks
 
-    filtered = _filter_margin_noise(extracted, page_count=info.page_count)
+    filtered = _filter_margin_noise(extracted, page_count=info.page_count, toc=info.toc)
     if not filtered:
         raise BookParseError("PDF contains no readable content after header/footer cleanup")
 
@@ -974,11 +1557,11 @@ def build_parsed_book_from_marker_json(
     )
     book_author = info.author or "Unknown Author"
 
-    toc_starts = _select_toc_chapter_starts(info.toc, page_count=info.page_count)
-    if toc_starts is not None:
+    toc_entries = _select_toc_chapter_starts(info.toc, page_count=info.page_count)
+    if toc_entries is not None:
         raw_chapters = _split_chapters_by_toc(
             filtered,
-            toc_starts,
+            toc_entries,
             book_title=book_title,
         )
     else:

@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Any, overload
 
 _PROGRESS_MIN_INTERVAL_SEC = 0.25
+_MAX_PDFTEXT_WORKERS = 4
+
+
+def resolve_pdftext_workers(cpu_count: int | None = None) -> int:
+    """Choose a bounded pdftext worker count that leaves CPU headroom for TTS."""
+    cores = os.cpu_count() if cpu_count is None else cpu_count
+    return min(_MAX_PDFTEXT_WORKERS, max(1, (cores or 2) // 2))
 
 
 def _emit_event(stream: Any, payload: dict[str, Any]) -> None:
@@ -216,12 +223,14 @@ def run_worker(
 
     models = create_model_dict(load_indra=True, no_server=True)
     _attach_indra_progress(models, stream)
+    pdftext_workers = resolve_pdftext_workers()
     config_parser = ConfigParser(
         {
             "mode": mode,
             "keep_headers_footers": True,
             "disable_image_extraction": True,
-            "disable_multiprocessing": True,
+            "disable_multiprocessing": pdftext_workers <= 1,
+            "pdftext_workers": pdftext_workers,
             "output_format": "json",
             "disable_tqdm": False,
         }
