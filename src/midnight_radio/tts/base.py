@@ -22,6 +22,7 @@ VoiceCategory = Literal[
     "classic",
     "late_night",
     "documentary",
+    "special",
     "base",
 ]
 

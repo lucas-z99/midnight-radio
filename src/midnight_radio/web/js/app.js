@@ -475,6 +475,7 @@ document.addEventListener("DOMContentLoaded", () => {
     { key: "classic", label: "Classic & Literary" },
     { key: "late_night", label: "Late Night & Calm" },
     { key: "documentary", label: "Documentary & Non-Fiction" },
+    { key: "special", label: "Special" },
   ]);
 
   function formatVoiceDisplayName(voice) {

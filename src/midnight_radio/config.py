@@ -451,6 +451,11 @@ class UserSettingsStore:
             if base_info is not None:
                 gender: VoiceGender = base_info.gender
             else:
-                gender = "female" if dominant_id.lower().startswith(("af_", "bf_")) else "male"
+                is_female = (
+                    len(dominant_id) >= 3
+                    and dominant_id[1].lower() == "f"
+                    and dominant_id[2] == "_"
+                )
+                gender = "female" if is_female else "male"
             voices.append(VoiceInfo(id=spec, name=name, accent=accent, gender=gender))
         return voices

@@ -31,7 +31,14 @@ def voice_sample_slug(voice_id: str) -> str:
     cleaned = _WHITESPACE_RE.sub(" ", voice_id).strip().lower()
     if not cleaned:
         raise ValueError("Voice ID must not be empty")
-    slug = cleaned.replace("+", "__").replace(":", "-").replace(".", "p")
+    slug = (
+        cleaned.replace("+", "__")
+        .replace(":", "-")
+        .replace(".", "p")
+        .replace("|", "_split_")
+        .replace("@", "_at_")
+        .replace("~", "_fx_")
+    )
     return _NON_SLUG_RE.sub("_", slug)
 
 

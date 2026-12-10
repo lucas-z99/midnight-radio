@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,15 @@ from midnight_radio.tts.base import (
     InvalidVoiceError,
     ModelNotReadyError,
     ModelStatus,
+    VoiceAccent,
     VoiceInfo,
     pcm_to_wav_bytes,
     validate_speed,
+)
+from midnight_radio.tts.effects import (
+    SUPPORTED_VOICE_EFFECTS,
+    VoiceEffect,
+    apply_voice_effect,
 )
 
 MODEL_FILENAME = "kokoro-v1.0.onnx"
@@ -307,6 +314,22 @@ CURATED_BLEND_VOICES: tuple[VoiceInfo, ...] = (
         category="storytelling",
         description="Vibrant, warm contemporary fiction",
     ),
+    VoiceInfo(
+        id="am_fenrir:0.42+bm_fable:0.38+am_santa:0.2@en-gb",
+        name="Fireside Raconteur",
+        accent="en-gb",
+        gender="male",
+        category="storytelling",
+        description="Weathered, old-world UK fireside tales",
+    ),
+    VoiceInfo(
+        id="af_bella:0.65+jf_gongitsune:0.35|jf_tebukuro:0.5+af_heart:0.5@en-us",
+        name="Folkloric Fable",
+        accent="en-us",
+        gender="female",
+        category="storytelling",
+        description="Lilting storybook cadence with Japanese folklore flair",
+    ),
     # Classic & Literary
     VoiceInfo(
         id="bm_george:0.6+bm_fable:0.4",
@@ -332,6 +355,14 @@ CURATED_BLEND_VOICES: tuple[VoiceInfo, ...] = (
         category="classic",
         description="Seasoned, stately epics & 19th-c. classics",
     ),
+    VoiceInfo(
+        id="bf_emma:0.55+ff_siwis:0.45@en-gb",
+        name="Parisian Salon",
+        accent="en-gb",
+        gender="female",
+        category="classic",
+        description="Velvety Anglo-French narrator for European classics",
+    ),
     # Late Night & Calm
     VoiceInfo(
         id="af_heart:0.55+af_nicole:0.45",
@@ -356,6 +387,22 @@ CURATED_BLEND_VOICES: tuple[VoiceInfo, ...] = (
         gender="female",
         category="late_night",
         description="Cozy, mellow slow-evening reading",
+    ),
+    VoiceInfo(
+        id="af_nicole:0.72+af_heart:0.28|bm_fable:0.55+af_heart:0.45@en-us",
+        name="Midnight Velvet",
+        accent="en-us",
+        gender="female",
+        category="late_night",
+        description="Whisper-soft headphone timbre with storybook phrasing",
+    ),
+    VoiceInfo(
+        id="af_nicole:0.45+jm_kumo:0.35+af_sky:0.2@en-us",
+        name="Neon Nocturne",
+        accent="en-us",
+        gender="female",
+        category="late_night",
+        description="Dreamy, soft cross-gender nocturne with Japanese warmth",
     ),
     # Documentary & Non-Fiction
     VoiceInfo(
@@ -390,15 +437,82 @@ CURATED_BLEND_VOICES: tuple[VoiceInfo, ...] = (
         category="documentary",
         description="Clear, steady journalism & tech",
     ),
+    VoiceInfo(
+        id="bm_lewis:0.5+hm_omega:0.3+zm_yunyang:0.2@en-gb",
+        name="World-Service Correspondent",
+        accent="en-gb",
+        gender="male",
+        category="documentary",
+        description="Poised international broadcast — UK, Hindi & Mandarin blend",
+    ),
+    VoiceInfo(
+        id="am_onyx:0.55+am_michael:0.45@en-gb",
+        name="Mid-Atlantic 1950s Broadcaster",
+        accent="en-gb",
+        gender="male",
+        category="documentary",
+        description="Golden-age transatlantic radio chronicle & history",
+    ),
+    # Special
+    VoiceInfo(
+        id="bm_george:0.5+am_onyx:0.5@en-gb~tube_radio",
+        name="2 AM Tube Radio",
+        accent="en-gb",
+        gender="male",
+        category="special",
+        description="Warm late-night broadcast through a vintage tabletop radio",
+    ),
+    VoiceInfo(
+        id="bf_lily:0.52+bm_daniel:0.48@en-gb~scifi_intercom",
+        name="Deep-Space Intercom",
+        accent="en-gb",
+        gender="female",
+        category="special",
+        description="Androgynous ship AI over a crisp starship comm channel",
+    ),
 )
 
 CURATED_ENGLISH_VOICES: tuple[VoiceInfo, ...] = (
     CURATED_BASE_ENGLISH_VOICES + CURATED_BLEND_VOICES
 )
 
+KOKORO_EXTENDED_VOICE_IDS: frozenset[str] = frozenset(
+    {
+        "ef_dora",
+        "em_alex",
+        "em_santa",
+        "ff_siwis",
+        "hf_alpha",
+        "hf_beta",
+        "hm_omega",
+        "hm_psi",
+        "if_sara",
+        "im_nicola",
+        "jf_alpha",
+        "jf_gongitsune",
+        "jf_nezumi",
+        "jf_tebukuro",
+        "jm_kumo",
+        "pf_dora",
+        "pm_alex",
+        "pm_santa",
+        "zf_xiaobei",
+        "zf_xiaoni",
+        "zf_xiaoxiao",
+        "zf_xiaoyi",
+        "zm_yunjian",
+        "zm_yunxi",
+        "zm_yunxia",
+        "zm_yunyang",
+    }
+)
+
 CURATED_BASE_VOICES_BY_ID: dict[str, VoiceInfo] = {
     voice.id: voice for voice in CURATED_BASE_ENGLISH_VOICES
 }
+ALLOWED_KOKORO_COMPONENT_VOICES: frozenset[str] = (
+    frozenset(CURATED_BASE_VOICES_BY_ID) | KOKORO_EXTENDED_VOICE_IDS
+)
 CURATED_VOICES_BY_ID: dict[str, VoiceInfo] = {
     voice.id: voice for voice in CURATED_ENGLISH_VOICES
 }
@@ -409,44 +523,65 @@ _WHITESPACE_RUN_RE = re.compile(r"\s+")
 _COLLAPSE_WS_RE = re.compile(r"\s+")
 
 
-def parse_voice_spec(voice: str) -> tuple[tuple[str, float], ...]:
-    """Parse a single voice ID or weighted blend spec (``voiceA:0.6+voiceB:0.4``)."""
-    cleaned = voice.strip()
+@dataclass(frozen=True)
+class ParsedVoiceSpec:
+    """Parsed Kokoro voice spec with optional split prosody, accent override, and FX."""
+
+    timbre: tuple[tuple[str, float], ...]
+    prosody: tuple[tuple[str, float], ...] | None = None
+    accent_override: VoiceAccent | None = None
+    effect: VoiceEffect | None = None
+
+    @property
+    def component_ids(self) -> tuple[str, ...]:
+        """Return unique base voice IDs across timbre and prosody in declaration order."""
+        seen: dict[str, None] = {}
+        for voice_id, _weight in self.timbre:
+            seen[voice_id] = None
+        if self.prosody is not None:
+            for voice_id, _weight in self.prosody:
+                seen[voice_id] = None
+        return tuple(seen.keys())
+
+
+def _parse_layer_spec(spec: str, *, full_voice: str) -> tuple[tuple[str, float], ...]:
+    cleaned = spec.strip()
     if not cleaned:
         raise InvalidVoiceError("Voice ID must not be empty")
 
     if "+" not in cleaned and ":" not in cleaned:
         if any(ch.isspace() for ch in cleaned):
-            raise InvalidVoiceError(f"Invalid voice ID: {voice!r}")
+            raise InvalidVoiceError(f"Invalid voice ID: {full_voice!r}")
         return ((cleaned, 1.0),)
 
     raw_parts = cleaned.split("+")
     if len(raw_parts) < 2:
         raise InvalidVoiceError(
-            f"Voice blend spec must combine at least two weighted voices with '+', got {voice!r}"
+            "Voice blend spec must combine at least two weighted voices with '+', "
+            f"got {full_voice!r}"
         )
 
     weights: dict[str, float] = {}
     for raw_part in raw_parts:
         part = raw_part.strip()
         if not part:
-            raise InvalidVoiceError(f"Empty component in voice blend spec: {voice!r}")
+            raise InvalidVoiceError(f"Empty component in voice blend spec: {full_voice!r}")
         if part.count(":") != 1:
             raise InvalidVoiceError(
-                f"Blend component must use 'voice:weight' format, got {part!r} in {voice!r}"
+                f"Blend component must use 'voice:weight' format, got {part!r} in {full_voice!r}"
             )
         raw_id, raw_weight = part.split(":", 1)
         voice_id = raw_id.strip()
         weight_str = raw_weight.strip()
         if not voice_id or any(ch.isspace() for ch in voice_id):
             raise InvalidVoiceError(
-                f"Invalid component voice ID {raw_id!r} in blend spec {voice!r}"
+                f"Invalid component voice ID {raw_id!r} in blend spec {full_voice!r}"
             )
         try:
             weight = float(weight_str)
         except ValueError as exc:
             raise InvalidVoiceError(
-                f"Invalid weight {raw_weight!r} for voice {voice_id!r} in blend spec {voice!r}"
+                f"Invalid weight {raw_weight!r} for voice {voice_id!r} in blend spec {full_voice!r}"
             ) from exc
         if not math.isfinite(weight) or weight <= 0.0:
             raise InvalidVoiceError(
@@ -457,9 +592,86 @@ def parse_voice_spec(voice: str) -> tuple[tuple[str, float], ...]:
 
     total = sum(weights.values())
     if not math.isfinite(total) or total <= 0.0:
-        raise InvalidVoiceError(f"Total blend weight must be positive, got {voice!r}")
+        raise InvalidVoiceError(f"Total blend weight must be positive, got {full_voice!r}")
 
     return tuple((vid, weight / total) for vid, weight in weights.items())
+
+
+def parse_full_voice_spec(voice: str) -> ParsedVoiceSpec:
+    """Parse ``<style_part>[@<en-us|en-gb>][~<effect>]`` including ``timbre|prosody``."""
+    cleaned = voice.strip()
+    if not cleaned:
+        raise InvalidVoiceError("Voice ID must not be empty")
+
+    effect: VoiceEffect | None = None
+    head = cleaned
+    if "~" in cleaned:
+        if cleaned.count("~") > 1:
+            raise InvalidVoiceError(
+                f"Voice spec must include at most one '~effect' suffix, got {voice!r}"
+            )
+        head, raw_effect = cleaned.split("~", 1)
+        effect_clean = raw_effect.strip().lower()
+        if not effect_clean or effect_clean not in SUPPORTED_VOICE_EFFECTS:
+            raise InvalidVoiceError(
+                f"Unsupported voice effect {raw_effect.strip()!r} in {voice!r}"
+            )
+        effect = "tube_radio" if effect_clean == "tube_radio" else "scifi_intercom"
+
+    head = head.strip()
+    if not head:
+        raise InvalidVoiceError(f"Voice spec is missing voice ID before '~': {voice!r}")
+
+    accent_override: VoiceAccent | None = None
+    style_part = head
+    if "@" in head:
+        if head.count("@") > 1:
+            raise InvalidVoiceError(
+                f"Voice spec must include at most one '@accent' suffix, got {voice!r}"
+            )
+        style_part, raw_accent = head.split("@", 1)
+        accent_clean = raw_accent.strip().lower()
+        if accent_clean not in ("en-us", "en-gb"):
+            raise InvalidVoiceError(
+                f"Unsupported accent override {raw_accent.strip()!r} in {voice!r}; "
+                "expected 'en-us' or 'en-gb'"
+            )
+        accent_override = "en-gb" if accent_clean == "en-gb" else "en-us"
+
+    style_part = style_part.strip()
+    if not style_part:
+        raise InvalidVoiceError(f"Voice spec is missing voice ID before '@': {voice!r}")
+
+    if "|" not in style_part:
+        return ParsedVoiceSpec(
+            timbre=_parse_layer_spec(style_part, full_voice=voice),
+            prosody=None,
+            accent_override=accent_override,
+            effect=effect,
+        )
+
+    split_parts = style_part.split("|")
+    if len(split_parts) != 2:
+        raise InvalidVoiceError(
+            f"Split voice spec must use 'timbre|prosody' format, got {voice!r}"
+        )
+    timbre_raw, prosody_raw = split_parts[0].strip(), split_parts[1].strip()
+    if not timbre_raw or not prosody_raw:
+        raise InvalidVoiceError(
+            f"Split voice spec must specify both timbre and prosody sides, got {voice!r}"
+        )
+
+    return ParsedVoiceSpec(
+        timbre=_parse_layer_spec(timbre_raw, full_voice=voice),
+        prosody=_parse_layer_spec(prosody_raw, full_voice=voice),
+        accent_override=accent_override,
+        effect=effect,
+    )
+
+
+def parse_voice_spec(voice: str) -> tuple[tuple[str, float], ...]:
+    """Parse a single voice ID or weighted blend spec (``voiceA:0.6+voiceB:0.4``)."""
+    return parse_full_voice_spec(voice).timbre
 
 
 def validate_voice_spec(
@@ -467,17 +679,28 @@ def validate_voice_spec(
     *,
     allowed_voices: Collection[str] | None = None,
 ) -> tuple[tuple[str, float], ...]:
-    """Parse and validate every component of a single or blended voice spec."""
-    components = parse_voice_spec(voice)
-    allowed = CURATED_BASE_VOICES_BY_ID if allowed_voices is None else allowed_voices
-    for component_id, _weight in components:
+    """Parse and validate every component of a single, blended, or split voice spec."""
+    spec = parse_full_voice_spec(voice)
+    allowed = ALLOWED_KOKORO_COMPONENT_VOICES if allowed_voices is None else allowed_voices
+    is_composite = (
+        spec.prosody is not None
+        or spec.accent_override is not None
+        or spec.effect is not None
+        or len(spec.timbre) > 1
+        or "+" in voice
+        or ":" in voice
+        or "|" in voice
+        or "@" in voice
+        or "~" in voice
+    )
+    for component_id in spec.component_ids:
         if component_id not in allowed:
-            if len(components) > 1 or "+" in voice or ":" in voice:
+            if is_composite:
                 raise InvalidVoiceError(
                     f"Unsupported voice ID {component_id!r} in blend spec {voice!r}"
                 )
             raise InvalidVoiceError(f"Unsupported voice ID: {voice!r}")
-    return components
+    return spec.timbre
 
 
 def _is_british_base_voice(voice_id: str) -> bool:
@@ -489,14 +712,16 @@ def _is_british_base_voice(voice_id: str) -> bool:
 
 
 def is_british_voice(voice: str) -> bool:
-    """Return True when the voice ID or highest-weighted blend component is UK English."""
+    """Return True when the voice ID, accent override, or dominant timbre is UK English."""
     cleaned = voice.strip()
     info = CURATED_VOICES_BY_ID.get(cleaned)
     if info is not None:
         return info.accent == "en-gb"
-    if "+" in cleaned or ":" in cleaned:
-        components = parse_voice_spec(cleaned)
-        dominant_id, _weight = max(components, key=lambda item: item[1])
+    if any(ch in cleaned for ch in ("|", "+", ":", "@", "~")):
+        spec = parse_full_voice_spec(cleaned)
+        if spec.accent_override is not None:
+            return spec.accent_override == "en-gb"
+        dominant_id, _weight = max(spec.timbre, key=lambda item: item[1])
         return _is_british_base_voice(dominant_id)
     return _is_british_base_voice(cleaned)
 
@@ -657,17 +882,17 @@ class KokoroEngine:
         loaded_voices = set(self._kokoro.get_voices())
         available: list[VoiceInfo] = []
         for voice in CURATED_ENGLISH_VOICES:
-            components = parse_voice_spec(voice.id)
-            if all(component_id in loaded_voices for component_id, _weight in components):
+            component_ids = parse_full_voice_spec(voice.id).component_ids
+            if all(component_id in loaded_voices for component_id in component_ids):
                 available.append(voice)
         return available
 
     def validate_voice(self, voice: str) -> tuple[tuple[str, float], ...]:
-        """Validate a single voice ID or weighted blend spec against curated/loaded voices."""
-        components = validate_voice_spec(voice, allowed_voices=CURATED_BASE_VOICES_BY_ID)
+        """Validate a single voice ID, blend, split timbre|prosody, accent, or FX spec."""
+        components = validate_voice_spec(voice, allowed_voices=ALLOWED_KOKORO_COMPONENT_VOICES)
         if self._kokoro is not None:
             loaded_ids = set(self._kokoro.get_voices())
-            for component_id, _weight in components:
+            for component_id in parse_full_voice_spec(voice).component_ids:
                 if component_id not in loaded_ids:
                     raise InvalidVoiceError(
                         f"Voice {component_id!r} is not present in {self.voices_path}"
@@ -741,13 +966,11 @@ class KokoroEngine:
             finally:
                 self._initializing = False
 
-    def _resolve_voice_arg(
+    def _blend_style_components(
         self,
         kokoro: Any,
         components: Sequence[tuple[str, float]],
-    ) -> str | np.ndarray:
-        if len(components) == 1:
-            return components[0][0]
+    ) -> np.ndarray:
         blended: np.ndarray | None = None
         for component_id, weight in components:
             style = np.asarray(kokoro.get_voice_style(component_id), dtype=np.float32)
@@ -756,6 +979,34 @@ class KokoroEngine:
         assert blended is not None
         return blended.astype(np.float32, copy=False)
 
+    def _resolve_voice_arg(
+        self,
+        kokoro: Any,
+        spec: ParsedVoiceSpec,
+    ) -> str | np.ndarray:
+        if spec.prosody is None:
+            if len(spec.timbre) == 1:
+                return spec.timbre[0][0]
+            return self._blend_style_components(kokoro, spec.timbre)
+
+        timbre_style = self._blend_style_components(kokoro, spec.timbre)
+        prosody_style = self._blend_style_components(kokoro, spec.prosody)
+        if (
+            timbre_style.shape != prosody_style.shape
+            or timbre_style.ndim < 1
+            or timbre_style.shape[-1] < 2
+            or timbre_style.shape[-1] % 2 != 0
+        ):
+            raise ValueError(
+                "Split voice styles must have matching shapes with an even final dimension, "
+                f"got {timbre_style.shape} and {prosody_style.shape}"
+            )
+        half = timbre_style.shape[-1] // 2
+        return np.concatenate(
+            [timbre_style[..., :half], prosody_style[..., half:]],
+            axis=-1,
+        ).astype(np.float32, copy=False)
+
     def synthesize(self, text: str, voice: str, speed: float) -> tuple[bytes, int]:
         """Synthesize normalized text into in-memory WAV bytes and sample rate."""
         if not is_playable(text):
@@ -763,17 +1014,18 @@ class KokoroEngine:
                 "Speech text must contain at least one alphanumeric character"
             )
         validated_speed = validate_speed(speed)
-        components = self.validate_voice(voice)
+        self.validate_voice(voice)
+        spec = parse_full_voice_spec(voice)
 
         kokoro = self._ensure_loaded()
         loaded_ids = set(kokoro.get_voices())
-        for component_id, _weight in components:
+        for component_id in spec.component_ids:
             if component_id not in loaded_ids:
                 raise InvalidVoiceError(
                     f"Voice {component_id!r} is not present in {self.voices_path}"
                 )
 
-        voice_arg = self._resolve_voice_arg(kokoro, components)
+        voice_arg = self._resolve_voice_arg(kokoro, spec)
         phonemes = self.phonemize(text, voice=voice.strip())
         segments = split_phoneme_segments(phonemes, max_phonemes=KOKORO_MAX_PHONEMES)
         if not segments:
@@ -798,6 +1050,8 @@ class KokoroEngine:
             pcm_parts.append(np.asarray(samples, dtype=np.float32).reshape(-1))
 
         combined_pcm = pcm_parts[0] if len(pcm_parts) == 1 else np.concatenate(pcm_parts)
+        if spec.effect is not None:
+            combined_pcm = apply_voice_effect(combined_pcm, sample_rate, spec.effect)
         return pcm_to_wav_bytes(combined_pcm, sample_rate), sample_rate
 
     def download_models(

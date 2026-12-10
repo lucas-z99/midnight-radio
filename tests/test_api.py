@@ -195,6 +195,7 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
         ):
             assert element_id in root_resp.text
         assert 'id="scan-vault-btn"' not in root_resp.text
+        assert 'data-voice-filter="special"' in root_resp.text
         assert 'data-voice-filter="scifi_odd"' not in root_resp.text
 
         sync_btn_start = root_resp.text.index('id="sync-vault-btn"')
@@ -657,6 +658,7 @@ def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
             "classic",
             "late_night",
             "documentary",
+            "special",
             "base",
         }.issubset(categories)
         for item in voices_payload:
