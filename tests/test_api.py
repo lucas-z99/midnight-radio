@@ -26,14 +26,19 @@ from midnight_radio.main import create_app
 from midnight_radio.tts import (
     CURATED_BLEND_VOICES,
     CURATED_ENGLISH_VOICES,
+    DEFAULT_SAMPLES_DIR,
     MODEL_FILENAME,
+    VOICE_SAMPLE_SPEED,
+    VOICE_SAMPLE_TEXT,
     VOICES_FILENAME,
     InvalidVoiceError,
     KokoroEngine,
     ModelNotReadyError,
     ModelStatus,
     VoiceInfo,
+    find_voice_sample_file,
     pcm_to_wav_bytes,
+    voice_sample_slug,
 )
 from midnight_radio.vault_sync import GitCommandRunner
 
@@ -167,7 +172,8 @@ def test_root_placeholder_and_static_mount(tmp_path: Path) -> None:
 
 def test_default_web_ui_assets_served(tmp_path: Path) -> None:
     cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
-    app = create_app(cfg, engine=FakeTTSEngine(ready=True))
+    engine = FakeTTSEngine(ready=True)
+    app = create_app(cfg, engine=engine)
     with TestClient(app) as client:
         root_resp = client.get("/")
         assert root_resp.status_code == 200
@@ -184,10 +190,12 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
             'id="import-pronunciations-btn"',
             'id="open-vault-btn"',
             'id="sync-vault-btn"',
+            'id="voice-filter-bar"',
             'aria-pressed="false"',
         ):
             assert element_id in root_resp.text
         assert 'id="scan-vault-btn"' not in root_resp.text
+        assert 'data-voice-filter="scifi_odd"' not in root_resp.text
 
         sync_btn_start = root_resp.text.index('id="sync-vault-btn"')
         sync_btn_end = root_resp.text.index(">", sync_btn_start)
@@ -203,6 +211,21 @@ def test_default_web_ui_assets_served(tmp_path: Path) -> None:
             assert js_resp.status_code == 200
             assert "javascript" in js_resp.headers["content-type"]
             assert js_resp.text.strip()
+
+        for voice in CURATED_ENGLISH_VOICES:
+            sample_hit = find_voice_sample_file(DEFAULT_SAMPLES_DIR, voice.id)
+            assert sample_hit is not None, f"Missing bundled sample for {voice.id}"
+
+        expected_mp3s = {f"{voice_sample_slug(v.id)}.mp3" for v in CURATED_ENGLISH_VOICES}
+        actual_mp3s = {p.name for p in DEFAULT_SAMPLES_DIR.glob("*.mp3")}
+        assert actual_mp3s == expected_mp3s
+
+        sample_resp = client.get("/api/voices/sample", params={"voice": "af_heart"})
+        assert sample_resp.status_code == 200
+        assert sample_resp.headers["content-type"].startswith("audio/mpeg")
+        assert sample_resp.headers["cache-control"] == "public, max-age=86400"
+        assert len(sample_resp.content) > 0
+        assert engine.calls == []
 
 
 def test_health_voices_and_model_download_lifecycle(tmp_path: Path) -> None:
@@ -503,6 +526,7 @@ def test_audio_endpoint_caching_validation_disconnect_and_zero_disk_wavs(
     assert list(tmp_path.rglob("*.wav")) == []
 
 
+
 def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
     tmp_path: Path,
 ) -> None:
@@ -578,6 +602,7 @@ def test_live_pronunciation_overrides_bust_cache_and_preserve_display_text(
     assert list(tmp_path.rglob("*.wav")) == []
 
 
+
 def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
     cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
@@ -622,9 +647,21 @@ def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
     with TestClient(app) as client:
         voices_resp = client.get("/api/voices")
         assert voices_resp.status_code == 200
-        voice_ids = {item["id"] for item in voices_resp.json()}
+        voices_payload = voices_resp.json()
+        voice_ids = {item["id"] for item in voices_payload}
         for preset in CURATED_BLEND_VOICES:
             assert preset.id in voice_ids
+        categories = {item.get("category") for item in voices_payload}
+        assert {
+            "storytelling",
+            "classic",
+            "late_night",
+            "documentary",
+            "base",
+        }.issubset(categories)
+        for item in voices_payload:
+            assert isinstance(item.get("category"), str) and item["category"]
+            assert isinstance(item.get("description"), str) and item["description"]
 
         book_id = client.post(
             "/api/books",
@@ -655,6 +692,7 @@ def test_api_voices_presets_and_blended_audio_synthesis(tmp_path: Path) -> None:
         assert unknown_blend.status_code == 400
 
     assert list(tmp_path.rglob("*.wav")) == []
+
 
 
 def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> None:
@@ -833,6 +871,7 @@ def test_pronunciation_prompt_download_and_override_upload(tmp_path: Path) -> No
     assert list(tmp_path.rglob("*.wav")) == []
 
 
+
 def test_user_settings_chunking_precedence_and_custom_voices_api(tmp_path: Path) -> None:
     cfg = AppConfig(data_dir=tmp_path / "data", vault_dir=tmp_path / "vault")
     cfg.models_dir.mkdir(parents=True, exist_ok=True)
@@ -1009,6 +1048,7 @@ def test_open_vault_endpoint_seeds_without_clobbering_and_invokes_opener(
         assert "Failed to open vault folder" in err_resp.json()["detail"]
 
     assert list(tmp_path.rglob("*.wav")) == []
+
 
 
 def test_health_vault_git_enabled_live_detection(
@@ -1211,6 +1251,7 @@ def test_sync_vault_endpoint_scenarios_and_concurrency_lock(tmp_path: Path) -> N
     }
 
     assert list(tmp_path.rglob("*.wav")) == []
+
 
 
 def test_upload_disambiguates_stem_preserves_sidecar_on_delete_and_reattaches(
@@ -1452,3 +1493,57 @@ def test_duplicate_upload_skips_reparse_via_sha256_precheck(tmp_path: Path) -> N
         )
         assert bad.status_code == 400
         assert counting_parser.parse_calls == 2
+
+
+def test_voice_sample_endpoint_static_hit_live_fallback_and_validation(tmp_path: Path) -> None:
+    # 1. Static file hit works even when model weights are missing and skips TTS engine
+    web_dir = tmp_path / "web"
+    samples_dir = web_dir / "samples"
+    samples_dir.mkdir(parents=True)
+    fake_mp3 = b"ID3-STATIC-MP3-PAYLOAD"
+    (samples_dir / f"{voice_sample_slug('af_heart')}.mp3").write_bytes(fake_mp3)
+
+    unready_client, unready_engine, _cfg = _make_test_app(
+        tmp_path / "unready",
+        ready=False,
+        static_dir=web_dir,
+    )
+    with unready_client:
+        static_resp = unready_client.get("/api/voices/sample", params={"voice": "af_heart"})
+        assert static_resp.status_code == 200
+        assert static_resp.headers["content-type"].startswith("audio/mpeg")
+        assert static_resp.headers["cache-control"] == "public, max-age=86400"
+        assert static_resp.content == fake_mp3
+        assert unready_engine.calls == []
+
+        # Missing static file falls back to live synthesis, returning 503 when model is absent
+        missing_model_resp = unready_client.get(
+            "/api/voices/sample",
+            params={"voice": "af_alloy"},
+        )
+        assert missing_model_resp.status_code == 503
+
+        # Missing/blank/unknown voice returns 400
+        assert unready_client.get("/api/voices/sample").status_code == 400
+        assert unready_client.get("/api/voices/sample", params={"voice": "   "}).status_code == 400
+        assert (
+            unready_client.get("/api/voices/sample", params={"voice": "zz_unknown"}).status_code
+            == 400
+        )
+
+    # 2. Missing static file falls back to in-memory synthesis + LRU cache with zero disk WAVs
+    live_client, live_engine, _cfg2 = _make_test_app(tmp_path / "live", ready=True)
+    with live_client:
+        first = live_client.get("/api/voices/sample", params={"voice": "af_heart"})
+        assert first.status_code == 200
+        assert first.headers["content-type"].startswith("audio/wav")
+        assert first.headers["cache-control"] == "no-store"
+        assert first.headers["x-sample-rate"] == "24000"
+        assert live_engine.calls == [(VOICE_SAMPLE_TEXT, "af_heart", VOICE_SAMPLE_SPEED)]
+
+        second = live_client.get("/api/voices/sample", params={"voice": "af_heart"})
+        assert second.status_code == 200
+        assert second.content == first.content
+        assert len(live_engine.calls) == 1
+
+    assert list(tmp_path.rglob("*.wav")) == []

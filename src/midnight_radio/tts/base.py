@@ -17,6 +17,13 @@ from midnight_radio.config import MAX_SPEED, MIN_SPEED
 ModelStatus = Literal["ready", "missing_model", "loading"]
 VoiceAccent = Literal["en-us", "en-gb"]
 VoiceGender = Literal["female", "male"]
+VoiceCategory = Literal[
+    "storytelling",
+    "classic",
+    "late_night",
+    "documentary",
+    "base",
+]
 
 
 @dataclass(frozen=True)
@@ -27,15 +34,22 @@ class VoiceInfo:
     name: str
     accent: VoiceAccent
     gender: VoiceGender
+    category: VoiceCategory | None = None
+    description: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         """Serialize voice metadata for HTTP API responses."""
-        return {
+        data: dict[str, str] = {
             "id": self.id,
             "name": self.name,
             "accent": self.accent,
             "gender": self.gender,
         }
+        if self.category is not None:
+            data["category"] = self.category
+        if self.description is not None:
+            data["description"] = self.description
+        return data
 
 
 class TTSError(Exception):

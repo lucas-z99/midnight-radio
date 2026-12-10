@@ -17,8 +17,11 @@ from midnight_radio.tts import (
     CURATED_BASE_ENGLISH_VOICES,
     CURATED_BLEND_VOICES,
     CURATED_ENGLISH_VOICES,
+    DEFAULT_SAMPLES_DIR,
     KOKORO_MAX_PHONEMES,
     MODEL_FILENAME,
+    VOICE_SAMPLE_SPEED,
+    VOICE_SAMPLE_TEXT,
     VOICES_FILENAME,
     AudioLRUCache,
     CachedAudio,
@@ -32,12 +35,15 @@ from midnight_radio.tts import (
     TTSEngine,
     TTSService,
     VoiceInfo,
+    find_voice_sample_file,
+    generate_voice_samples,
     is_british_voice,
     make_audio_cache_key,
     parse_voice_spec,
     pcm_to_wav_bytes,
     split_phoneme_segments,
     validate_voice_spec,
+    voice_sample_slug,
 )
 from midnight_radio.tts import (
     kokoro as kokoro_module,
@@ -674,3 +680,214 @@ def test_kokoro_engine_blended_embedding_synthesis_and_service(tmp_path: Path) -
             await service.synthesize("Bad blend.", "af_heart:0.5", 1.0)
 
     asyncio.run(_run_service())
+
+
+def test_curated_book_voices_catalog_and_three_component_blend(tmp_path: Path) -> None:
+    book_categories = {"storytelling", "classic", "late_night", "documentary"}
+
+    # Base voices all carry "base" category and concise descriptions
+    assert len(CURATED_BASE_ENGLISH_VOICES) == 28
+    for base_voice in CURATED_BASE_ENGLISH_VOICES:
+        assert base_voice.category == "base"
+        assert base_voice.description and base_voice.description.strip()
+
+    # Curated book blends have unique IDs/names, valid components, and full mood coverage
+    blend_ids = [v.id for v in CURATED_BLEND_VOICES]
+    blend_names = [v.name for v in CURATED_BLEND_VOICES]
+    assert len(blend_ids) == len(set(blend_ids))
+    assert len(blend_names) == len(set(blend_names))
+    removed_names = {
+        "Orbital AI",
+        "Midnight Noir",
+        "Uncanny Chronicle",
+        "Glass Horizon",
+        "Adventure & Wit",
+        "Measured American Prose",
+        "Velvet Baritone",
+    }
+    assert not removed_names.intersection(blend_names)
+
+    seen_categories: set[str] = set()
+    seen_accents: set[str] = set()
+    seen_genders: set[str] = set()
+    for blend in CURATED_BLEND_VOICES:
+        components = validate_voice_spec(blend.id)
+        assert len(components) >= 2
+        assert blend.category in book_categories
+        assert blend.description and blend.description.strip()
+        expected_accent = "en-gb" if is_british_voice(blend.id) else "en-us"
+        assert blend.accent == expected_accent
+        seen_categories.add(blend.category)
+        seen_accents.add(blend.accent)
+        seen_genders.add(blend.gender)
+
+    assert seen_categories == book_categories
+    assert seen_accents == {"en-us", "en-gb"}
+    assert seen_genders == {"female", "male"}
+
+    # VoiceInfo.to_dict includes optional metadata only when present
+    plain = VoiceInfo(id="af_heart:0.5+af_bella:0.5", name="Plain", accent="en-us", gender="female")
+    assert plain.to_dict() == {
+        "id": "af_heart:0.5+af_bella:0.5",
+        "name": "Plain",
+        "accent": "en-us",
+        "gender": "female",
+    }
+    described = VoiceInfo(
+        id="af_heart:0.6+af_bella:0.4",
+        name="Warm US Narrator",
+        accent="en-us",
+        gender="female",
+        category="storytelling",
+        description="Warm fiction",
+    )
+    assert described.to_dict()["category"] == "storytelling"
+    assert described.to_dict()["description"] == "Warm fiction"
+
+    # Three-component book blend computes exact weighted embedding & dominant accent G2P
+    models_dir = tmp_path / "models3"
+    models_dir.mkdir()
+    (models_dir / MODEL_FILENAME).write_bytes(b"fake-onnx")
+    (models_dir / VOICES_FILENAME).write_bytes(b"fake-voices")
+
+    styles = {
+        "bm_george": np.full((1, 256), 2.0, dtype=np.float32),
+        "bm_lewis": np.full((1, 256), 4.0, dtype=np.float32),
+        "am_santa": np.full((1, 256), 10.0, dtype=np.float32),
+    }
+    captured: list[tuple[str, object]] = []
+
+    class _FakeG2P:
+        def __init__(self, british: bool) -> None:
+            self.british = british
+
+        def __call__(self, text: str) -> tuple[str, list[str]]:
+            return (f"{'uk' if self.british else 'us'}:{text}", [])
+
+    class _FakeKokoro:
+        def get_voices(self) -> list[str]:
+            return list(styles.keys())
+
+        def get_voice_style(self, name: str) -> np.ndarray:
+            return styles[name]
+
+        def create(
+            self,
+            text: str,
+            voice: object,
+            speed: float = 1.0,
+            is_phonemes: bool = False,
+        ) -> tuple[np.ndarray, int]:
+            captured.append((text, voice))
+            return np.full(80, 0.1, dtype=np.float32), 24_000
+
+    engine = KokoroEngine(
+        models_dir=models_dir,
+        kokoro_factory=lambda _m, _v: _FakeKokoro(),
+        g2p_factory=lambda british: _FakeG2P(british),
+    )
+    wav, sr = engine.synthesize(
+        "Long ago, in an old city.",
+        "bm_george:0.55+bm_lewis:0.3+am_santa:0.15",
+        1.0,
+    )
+    assert sr == 24_000
+    assert _read_wav_info(wav)[3] == 80
+    phonemes, voice_vec = captured[-1]
+    assert phonemes.startswith("uk:")
+    assert isinstance(voice_vec, np.ndarray)
+    expected_val = 0.55 * 2.0 + 0.3 * 4.0 + 0.15 * 10.0  # 3.8
+    assert np.allclose(voice_vec, np.full((1, 256), expected_val, dtype=np.float32))
+
+
+def test_voice_sample_slug_lookup_and_atomic_generation(tmp_path: Path) -> None:
+    # All 42 curated voices map to unique, filesystem-safe ASCII slugs
+    slugs = [voice_sample_slug(v.id) for v in CURATED_ENGLISH_VOICES]
+    assert len(slugs) == 42
+    assert len(set(slugs)) == len(slugs)
+    assert all(slug.isascii() and "/" not in slug and ":" not in slug for slug in slugs)
+    assert voice_sample_slug("af_heart:0.6+af_bella:0.4") == "af_heart-0p6__af_bella-0p4"
+
+    for blank in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError):
+            voice_sample_slug(blank)
+
+    # find_voice_sample_file prefers .mp3, falls back to .wav, ignores empty files
+    samples_dir = tmp_path / "samples"
+    samples_dir.mkdir()
+    assert find_voice_sample_file(samples_dir, "af_heart") is None
+    assert find_voice_sample_file(samples_dir, "   ") is None
+
+    slug = voice_sample_slug("af_heart")
+    wav_path = samples_dir / f"{slug}.wav"
+    mp3_path = samples_dir / f"{slug}.mp3"
+
+    wav_path.write_bytes(b"")
+    assert find_voice_sample_file(samples_dir, "af_heart") is None
+
+    wav_path.write_bytes(b"RIFFfakewav")
+    assert find_voice_sample_file(samples_dir, "af_heart") == (wav_path, "audio/wav")
+
+    mp3_path.write_bytes(b"")
+    assert find_voice_sample_file(samples_dir, "af_heart") == (wav_path, "audio/wav")
+
+    mp3_path.write_bytes(b"ID3fakemp3")
+    assert find_voice_sample_file(samples_dir, "af_heart") == (mp3_path, "audio/mpeg")
+
+    # generate_voice_samples writes atomically, skips existing unless force=True
+    gen_dir = tmp_path / "generated"
+    stub = _StubEngine()
+    target_voices = list(CURATED_ENGLISH_VOICES[:2])
+
+    progress_events: list[tuple[int, int, str, bool]] = []
+    written = generate_voice_samples(
+        gen_dir,
+        engine=stub,
+        voices=target_voices,
+        fmt="wav",
+        force=False,
+        progress_callback=lambda idx, total, v, _p, skipped: progress_events.append(
+            (idx, total, v.id, skipped)
+        ),
+    )
+    assert len(written) == 2
+    assert all(p.is_file() and p.suffix == ".wav" and p.stat().st_size > 44 for p in written)
+    assert not list(gen_dir.glob("*.tmp"))
+    assert stub.calls == [
+        (VOICE_SAMPLE_TEXT, target_voices[0].id, VOICE_SAMPLE_SPEED),
+        (VOICE_SAMPLE_TEXT, target_voices[1].id, VOICE_SAMPLE_SPEED),
+    ]
+    assert progress_events == [
+        (1, 2, target_voices[0].id, False),
+        (2, 2, target_voices[1].id, False),
+    ]
+
+    # Second run without force skips already generated files
+    stub.calls.clear()
+    progress_events.clear()
+    generate_voice_samples(
+        gen_dir,
+        engine=stub,
+        voices=target_voices,
+        fmt="wav",
+        force=False,
+        progress_callback=lambda idx, total, v, _p, skipped: progress_events.append(
+            (idx, total, v.id, skipped)
+        ),
+    )
+    assert stub.calls == []
+    assert progress_events == [
+        (1, 2, target_voices[0].id, True),
+        (2, 2, target_voices[1].id, True),
+    ]
+
+    # force=True re-synthesizes existing samples
+    generate_voice_samples(
+        gen_dir,
+        engine=stub,
+        voices=target_voices,
+        fmt="wav",
+        force=True,
+    )
+    assert len(stub.calls) == 2
+    assert DEFAULT_SAMPLES_DIR.name == "samples"

@@ -1,4 +1,5 @@
 import {
+  ApiError,
   cancelOrDismissImport,
   deleteBook,
   downloadPronunciationPrompt,
@@ -7,6 +8,7 @@ import {
   fetchChapterChunks,
   fetchHealth,
   fetchImports,
+  fetchVoiceSampleBlob,
   fetchVoices,
   getChunkerOverrides,
   openVaultFolder,
@@ -113,6 +115,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     voiceBtn: document.getElementById("voice-btn"),
     voiceMenu: document.getElementById("voice-menu"),
+    voiceFilterBar: document.getElementById("voice-filter-bar"),
+    voiceFilterPills: Array.from(document.querySelectorAll(".voice-filter-pill[data-voice-filter]")),
     voiceList: document.getElementById("voice-list"),
     speedDecBtn: document.getElementById("speed-dec-btn"),
     speedSelect: document.getElementById("speed-select"),
@@ -141,6 +145,12 @@ document.addEventListener("DOMContentLoaded", () => {
     tocCollapsedDesktop: false,
     tocDrawerOpenMobile: false,
     voiceMenuOpen: false,
+    voiceFilter: "all",
+    previewVoiceId: null,
+    previewStatus: "idle", // "idle" | "loading" | "playing"
+    previewToken: 0,
+    previewAbortController: null,
+    previewBlobCache: new Map(),
     sleepMenuOpen: false,
     toolsMenuOpen: false,
     isDownloadingPrompt: false,
@@ -196,6 +206,9 @@ document.addEventListener("DOMContentLoaded", () => {
     els.voiceMenu.hidden = !state.voiceMenuOpen;
     els.voiceBtn.setAttribute("aria-expanded", String(state.voiceMenuOpen));
     els.voiceBtn.classList.toggle("is-active", state.voiceMenuOpen);
+    if (!state.voiceMenuOpen && state.previewStatus !== "idle") {
+      stopVoicePreview();
+    }
 
     els.sleepMenu.hidden = !state.sleepMenuOpen;
     els.sleepBtn.setAttribute("aria-expanded", String(state.sleepMenuOpen));
@@ -457,15 +470,206 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  function formatVoiceLabel(voice) {
-    const genderLabel = voice.gender === "female" ? "Female" : "Male";
-    if (voice.name.toLowerCase().includes(genderLabel.toLowerCase())) {
-      return voice.name;
-    }
-    return `${voice.name} (${genderLabel})`;
+  const VOICE_CATEGORY_GROUPS = Object.freeze([
+    { key: "storytelling", label: "Storytelling & Fiction" },
+    { key: "classic", label: "Classic & Literary" },
+    { key: "late_night", label: "Late Night & Calm" },
+    { key: "documentary", label: "Documentary & Non-Fiction" },
+  ]);
+
+  function formatVoiceDisplayName(voice) {
+    const raw = String(voice?.name || voice?.id || "");
+    const stripped = raw.replace(/\s*\((?:US|UK)\s+(?:Female|Male)\)$/i, "").trim();
+    return stripped || raw;
   }
 
-  function createVoiceOptionButton(voiceId, label, isSelected) {
+  function formatVoiceMeta(voice) {
+    if (!voice || typeof voice !== "object") return "";
+    const parts = [];
+    if (voice.accent === "en-gb") {
+      parts.push("UK");
+    } else if (voice.accent === "en-us") {
+      parts.push("US");
+    }
+    if (voice.gender === "female") {
+      parts.push("F");
+    } else if (voice.gender === "male") {
+      parts.push("M");
+    }
+    return parts.join(" · ");
+  }
+
+  const PREVIEW_PLAY_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>';
+  const PREVIEW_STOP_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>';
+  const PREVIEW_MAX_CACHE_ENTRIES = 64;
+
+  const previewAudio = new Audio();
+  previewAudio.preload = "auto";
+  previewAudio.addEventListener("ended", () => {
+    state.previewVoiceId = null;
+    state.previewStatus = "idle";
+    syncVoicePreviewButtons();
+  });
+  previewAudio.addEventListener("error", () => {
+    if (!previewAudio.getAttribute("src") || state.previewStatus === "idle") {
+      return;
+    }
+    stopVoicePreview();
+    showToast("Could not play voice sample.", { isError: true });
+  });
+
+  function renderPreviewButtonIcon(button, status) {
+    if (status === "playing") {
+      button.innerHTML = PREVIEW_STOP_SVG;
+    } else if (status === "loading") {
+      const spinner = document.createElement("span");
+      spinner.className = "spinner spinner-sm";
+      spinner.setAttribute("aria-hidden", "true");
+      button.replaceChildren(spinner);
+    } else {
+      button.innerHTML = PREVIEW_PLAY_SVG;
+    }
+  }
+
+  function applyPreviewButtonState(button, voiceId) {
+    const status = voiceId && voiceId === state.previewVoiceId ? state.previewStatus : "idle";
+    const isPlaying = status === "playing";
+    const isLoading = status === "loading";
+    button.classList.toggle("is-playing", isPlaying);
+    button.classList.toggle("is-loading", isLoading);
+    button.setAttribute("aria-pressed", String(isPlaying || isLoading));
+    button.title = isPlaying
+      ? "Stop sample"
+      : isLoading
+        ? "Loading sample…"
+        : "Listen to a sample";
+    if (button.dataset.previewState !== status) {
+      button.dataset.previewState = status;
+      renderPreviewButtonIcon(button, status);
+    }
+  }
+
+  function syncVoicePreviewButtons() {
+    const buttons = els.voiceList.querySelectorAll(".voice-preview-btn");
+    for (const button of buttons) {
+      applyPreviewButtonState(button, button.dataset.previewVoiceId);
+    }
+  }
+
+  function stopVoicePreview() {
+    state.previewToken += 1;
+    if (state.previewAbortController) {
+      state.previewAbortController.abort();
+      state.previewAbortController = null;
+    }
+    const hadActivity =
+      state.previewStatus !== "idle" ||
+      state.previewVoiceId !== null ||
+      Boolean(previewAudio.getAttribute("src"));
+    state.previewVoiceId = null;
+    state.previewStatus = "idle";
+    if (hadActivity) {
+      previewAudio.pause();
+      previewAudio.removeAttribute("src");
+      previewAudio.load();
+    }
+    syncVoicePreviewButtons();
+  }
+
+  function revokePreviewBlobCache() {
+    for (const url of state.previewBlobCache.values()) {
+      URL.revokeObjectURL(url);
+    }
+    state.previewBlobCache.clear();
+  }
+
+  async function toggleVoicePreview(voiceId) {
+    if (!voiceId) return;
+    if (
+      (state.previewStatus === "playing" || state.previewStatus === "loading") &&
+      state.previewVoiceId === voiceId
+    ) {
+      stopVoicePreview();
+      return;
+    }
+
+    stopVoicePreview();
+    if (player.isPlaying) {
+      player.pause({ commitProgress: true });
+    }
+
+    const token = ++state.previewToken;
+    state.previewVoiceId = voiceId;
+    state.previewStatus = "loading";
+    syncVoicePreviewButtons();
+
+    try {
+      let url = state.previewBlobCache.get(voiceId);
+      if (!url) {
+        const controller = new AbortController();
+        state.previewAbortController = controller;
+        const blob = await fetchVoiceSampleBlob(voiceId, controller.signal);
+        if (token !== state.previewToken || controller.signal.aborted) {
+          return;
+        }
+        state.previewAbortController = null;
+        url = URL.createObjectURL(blob);
+        if (state.previewBlobCache.size >= PREVIEW_MAX_CACHE_ENTRIES) {
+          const oldest = state.previewBlobCache.entries().next().value;
+          if (oldest) {
+            const [oldestKey, oldestUrl] = oldest;
+            state.previewBlobCache.delete(oldestKey);
+            URL.revokeObjectURL(oldestUrl);
+          }
+        }
+        state.previewBlobCache.set(voiceId, url);
+      }
+
+      if (token !== state.previewToken) {
+        return;
+      }
+
+      previewAudio.src = url;
+      state.previewStatus = "playing";
+      syncVoicePreviewButtons();
+      await previewAudio.play();
+    } catch (err) {
+      if (err?.name === "AbortError" || token !== state.previewToken) {
+        return;
+      }
+      stopVoicePreview();
+      if (err instanceof ApiError && err.status === 503) {
+        void refreshHealth();
+        showToast("Voice model is missing. Download the model to preview custom voices.", {
+          isError: true,
+        });
+        return;
+      }
+      if (err?.name === "NotAllowedError") {
+        showToast("Browser blocked audio playback. Try clicking Play again.", { isError: true });
+        return;
+      }
+      showToast(err?.detail || err?.message || "Could not load voice sample.", {
+        isError: true,
+      });
+    }
+  }
+
+  function createVoiceRow(voiceOrId, isSelected) {
+    const isObj = voiceOrId && typeof voiceOrId === "object";
+    const voiceId = isObj ? voiceOrId.id : String(voiceOrId);
+    const label = isObj ? formatVoiceDisplayName(voiceOrId) : voiceId;
+    const meta = isObj ? formatVoiceMeta(voiceOrId) : "";
+    const description = isObj && typeof voiceOrId.description === "string"
+      ? voiceOrId.description.trim()
+      : "";
+
+    const row = document.createElement("div");
+    row.className = isSelected ? "voice-row is-active" : "voice-row";
+    row.dataset.voiceId = voiceId;
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = isSelected ? "voice-option is-active" : "voice-option";
@@ -473,17 +677,49 @@ document.addEventListener("DOMContentLoaded", () => {
     button.setAttribute("aria-checked", String(isSelected));
     button.dataset.voiceId = voiceId;
 
+    const copyEl = document.createElement("span");
+    copyEl.className = "voice-option-copy";
+
+    const topEl = document.createElement("span");
+    topEl.className = "voice-option-top";
+
     const textSpan = document.createElement("span");
     textSpan.className = "voice-option-label";
     textSpan.textContent = label;
+    topEl.appendChild(textSpan);
+
+    if (meta) {
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "voice-option-meta";
+      metaSpan.textContent = meta;
+      topEl.appendChild(metaSpan);
+    }
+
+    copyEl.appendChild(topEl);
+
+    if (description) {
+      const descSpan = document.createElement("span");
+      descSpan.className = "voice-option-desc";
+      descSpan.textContent = description;
+      copyEl.appendChild(descSpan);
+    }
 
     const checkSpan = document.createElement("span");
     checkSpan.className = "voice-option-check";
     checkSpan.setAttribute("aria-hidden", "true");
     checkSpan.textContent = "✓";
 
-    button.append(textSpan, checkSpan);
-    return button;
+    button.append(copyEl, checkSpan);
+
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "voice-preview-btn";
+    previewBtn.dataset.previewVoiceId = voiceId;
+    previewBtn.setAttribute("aria-label", `Listen to a sample of ${label}`);
+    applyPreviewButtonState(previewBtn, voiceId);
+
+    row.append(button, previewBtn);
+    return row;
   }
 
   function updateVoiceButtonTitle(voiceId, speedValue) {
@@ -493,36 +729,99 @@ document.addEventListener("DOMContentLoaded", () => {
     els.voiceBtn.title = `Voice: ${voiceLabel} · ${speedLabel}`;
   }
 
+  function syncVoiceFilterPills() {
+    for (const pill of els.voiceFilterPills) {
+      const isSelected = pill.dataset.voiceFilter === state.voiceFilter;
+      pill.classList.toggle("is-active", isSelected);
+      pill.setAttribute("aria-pressed", String(isSelected));
+    }
+  }
+
+  function appendVoiceGroup(fragment, label, voices, currentVoice) {
+    if (!voices.length) return false;
+    const heading = document.createElement("div");
+    heading.className = "voice-group-heading";
+    heading.textContent = label;
+    fragment.appendChild(heading);
+
+    let matched = false;
+    for (const voice of voices) {
+      const isSelected = voice.id === currentVoice;
+      if (isSelected) matched = true;
+      fragment.appendChild(createVoiceRow(voice, isSelected));
+    }
+    return matched;
+  }
+
   function renderVoicesSelect(selectedVoice) {
     const current = selectedVoice || player.voice;
     const fragment = document.createDocumentFragment();
+    const hasCategories = state.voices.some((v) => Boolean(v.category));
 
-    const groups = [
-      { label: "US English", accent: "en-us" },
-      { label: "UK English", accent: "en-gb" },
-    ];
+    if (els.voiceFilterBar) {
+      els.voiceFilterBar.hidden = !hasCategories;
+    }
+    syncVoiceFilterPills();
 
     let matched = false;
-    for (const group of groups) {
-      const matching = state.voices.filter((v) => v.accent === group.accent);
-      if (!matching.length) continue;
-
-      const heading = document.createElement("div");
-      heading.className = "voice-group-heading";
-      heading.textContent = group.label;
-      fragment.appendChild(heading);
-
-      for (const voice of matching) {
-        const isSelected = voice.id === current;
-        if (isSelected) matched = true;
-        fragment.appendChild(
-          createVoiceOptionButton(voice.id, formatVoiceLabel(voice), isSelected)
-        );
+    if (hasCategories) {
+      const filter = state.voiceFilter || "all";
+      if (filter === "all") {
+        const customVoices = state.voices.filter((v) => !v.category);
+        if (appendVoiceGroup(fragment, "Custom Voices", customVoices, current)) {
+          matched = true;
+        }
+        for (const group of VOICE_CATEGORY_GROUPS) {
+          const matching = state.voices.filter((v) => v.category === group.key);
+          if (appendVoiceGroup(fragment, group.label, matching, current)) {
+            matched = true;
+          }
+        }
+        const baseUs = state.voices.filter((v) => v.category === "base" && v.accent === "en-us");
+        const baseUk = state.voices.filter((v) => v.category === "base" && v.accent === "en-gb");
+        if (appendVoiceGroup(fragment, "Base · US English", baseUs, current)) {
+          matched = true;
+        }
+        if (appendVoiceGroup(fragment, "Base · UK English", baseUk, current)) {
+          matched = true;
+        }
+      } else if (filter === "base") {
+        const baseUs = state.voices.filter((v) => v.category === "base" && v.accent === "en-us");
+        const baseUk = state.voices.filter((v) => v.category === "base" && v.accent === "en-gb");
+        if (appendVoiceGroup(fragment, "Base · US English", baseUs, current)) {
+          matched = true;
+        }
+        if (appendVoiceGroup(fragment, "Base · UK English", baseUk, current)) {
+          matched = true;
+        }
+      } else {
+        const group = VOICE_CATEGORY_GROUPS.find((item) => item.key === filter);
+        const matching = state.voices.filter((v) => v.category === filter);
+        if (appendVoiceGroup(fragment, group ? group.label : filter, matching, current)) {
+          matched = true;
+        }
+      }
+    } else {
+      const groups = [
+        { label: "US English", accent: "en-us" },
+        { label: "UK English", accent: "en-gb" },
+      ];
+      for (const group of groups) {
+        const matching = state.voices.filter((v) => v.accent === group.accent);
+        if (appendVoiceGroup(fragment, group.label, matching, current)) {
+          matched = true;
+        }
       }
     }
 
-    if (!matched && current) {
-      fragment.appendChild(createVoiceOptionButton(current, current, true));
+    const currentKnown = state.voices.some((v) => v.id === current);
+    if (!matched && current && !currentKnown && (!hasCategories || state.voiceFilter === "all")) {
+      fragment.appendChild(createVoiceRow(current, true));
+    } else if (fragment.childElementCount === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "voice-empty";
+      emptyEl.textContent = "No voices in this style.";
+      fragment.appendChild(emptyEl);
     }
 
     els.voiceList.replaceChildren(fragment);
@@ -538,8 +837,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (isSelected) matched = true;
       option.classList.toggle("is-active", isSelected);
       option.setAttribute("aria-checked", String(isSelected));
+      const row = option.closest(".voice-row");
+      if (row) {
+        row.classList.toggle("is-active", isSelected);
+      }
     }
-    if (!matched && current) {
+    if (!matched && current && !state.voices.some((v) => v.id === current)) {
       renderVoicesSelect(current);
     }
     updateVoiceButtonTitle(current, speedValue);
@@ -1171,6 +1474,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const player = new AudioPlayer({
     onStateChange: (snapshot) => {
+      if (snapshot.isPlaying && state.previewStatus !== "idle") {
+        stopVoicePreview();
+      }
       renderPlayerState(snapshot);
     },
     onChunkChange: (chunk, scrollOpts) => {
@@ -1724,17 +2030,41 @@ document.addEventListener("DOMContentLoaded", () => {
         activeOption?.scrollIntoView({ block: "nearest" });
       }
     });
+    for (const pill of els.voiceFilterPills) {
+      pill.addEventListener("click", (e) => {
+        blurPointerButton(e);
+        e.stopPropagation();
+        const nextFilter = pill.dataset.voiceFilter || "all";
+        if (nextFilter === state.voiceFilter) return;
+        state.voiceFilter = nextFilter;
+        renderVoicesSelect(player.voice);
+        els.voiceList.scrollTop = 0;
+      });
+    }
     els.voiceList.addEventListener("click", (e) => {
       const target = e.target;
+      const previewBtn = target instanceof Element ? target.closest(".voice-preview-btn") : null;
+      if (previewBtn) {
+        blurPointerButton(e);
+        e.stopPropagation();
+        const voiceId = previewBtn.dataset.previewVoiceId;
+        if (voiceId) {
+          void toggleVoicePreview(voiceId);
+        }
+        return;
+      }
+
       const option = target instanceof Element ? target.closest(".voice-option") : null;
       if (!option) return;
       blurPointerButton(e);
+      e.stopPropagation();
       const voiceId = option.dataset.voiceId;
       if (voiceId) {
+        if (player.isPlaying) {
+          stopVoicePreview();
+        }
         player.setVoice(voiceId);
       }
-      state.voiceMenuOpen = false;
-      syncOverlayUI();
     });
     els.speedSelect.addEventListener("change", (e) => {
       player.setSpeed(Number(e.target.value));
@@ -1840,6 +2170,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     window.addEventListener("pagehide", () => {
       flushProgressSave({ keepalive: true });
+      stopVoicePreview();
+      revokePreviewBlobCache();
       player.stopAndCleanup();
     });
 

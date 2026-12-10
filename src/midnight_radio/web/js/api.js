@@ -91,6 +91,31 @@ export function fetchVoices() {
   return requestJson("/api/voices");
 }
 
+/**
+ * Build audio sample preview URL for a voice ID.
+ * @param {string} voiceId
+ */
+export function buildVoiceSampleUrl(voiceId) {
+  const query = new URLSearchParams();
+  query.set("voice", voiceId);
+  return `/api/voices/sample?${query.toString()}`;
+}
+
+/**
+ * Fetch synthesized or bundled sample audio for a voice as a Blob.
+ * Allows standard HTTP caching for bundled static samples.
+ * @param {string} voiceId
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Blob>}
+ */
+export async function fetchVoiceSampleBlob(voiceId, signal) {
+  const response = await fetch(buildVoiceSampleUrl(voiceId), { signal });
+  if (!response.ok) {
+    throw new ApiError(response.status, await parseErrorDetail(response));
+  }
+  return response.blob();
+}
+
 export function fetchBooks() {
   return requestJson("/api/books");
 }

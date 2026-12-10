@@ -48,6 +48,8 @@ from midnight_radio.parsers import BookParseError, BookParser, EpubParser, PdfMo
 from midnight_radio.pdf_import import PdfImportService
 from midnight_radio.storage import BookNotFoundError, LibraryStore
 from midnight_radio.tts import (
+    VOICE_SAMPLE_SPEED,
+    VOICE_SAMPLE_TEXT,
     InvalidSpeechTextError,
     InvalidSpeedError,
     InvalidVoiceError,
@@ -56,6 +58,8 @@ from midnight_radio.tts import (
     SynthesisCancelledError,
     TTSEngine,
     TTSService,
+    VoiceValidatingEngine,
+    find_voice_sample_file,
     is_british_voice,
     validate_speed,
     validate_voice_spec,
@@ -462,6 +466,57 @@ def create_app(
                 voices.append(item)
                 seen_ids.add(item["id"])
         return voices
+
+    @app.get("/api/voices/sample", response_model=None)
+    async def get_voice_sample(
+        request: Request,
+        voice: str | None = None,
+    ) -> Response:
+        cleaned_voice = (voice or "").strip()
+        if not cleaned_voice:
+            raise HTTPException(status_code=400, detail="voice must not be empty")
+
+        if isinstance(resolved_tts_service.engine, VoiceValidatingEngine):
+            try:
+                resolved_tts_service.engine.validate_voice(cleaned_voice)
+            except InvalidVoiceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            voices = resolved_tts_service.list_voices()
+            if voices and cleaned_voice not in {item.id for item in voices}:
+                raise HTTPException(status_code=400, detail=f"Unsupported voice ID: {voice!r}")
+
+        sample_hit = find_voice_sample_file(resolved_static_dir / "samples", cleaned_voice)
+        if sample_hit is not None:
+            sample_path, media_type = sample_hit
+            return FileResponse(
+                sample_path,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
+        try:
+            wav_bytes, sample_rate = await resolved_tts_service.synthesize(
+                VOICE_SAMPLE_TEXT,
+                cleaned_voice,
+                VOICE_SAMPLE_SPEED,
+                is_cancelled=request.is_disconnected,
+            )
+        except SynthesisCancelledError:
+            return Response(status_code=499)
+        except ModelNotReadyError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (InvalidVoiceError, InvalidSpeedError, InvalidSpeechTextError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Sample-Rate": str(sample_rate),
+            },
+        )
 
     @app.get("/api/books")
     async def get_books() -> list[dict[str, Any]]:
