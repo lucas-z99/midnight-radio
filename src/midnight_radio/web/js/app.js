@@ -111,7 +111,9 @@ document.addEventListener("DOMContentLoaded", () => {
     playbackSpinner: document.getElementById("playback-spinner"),
     playbackStatusText: document.getElementById("playback-status-text"),
 
-    voiceSelect: document.getElementById("voice-select"),
+    voiceBtn: document.getElementById("voice-btn"),
+    voiceMenu: document.getElementById("voice-menu"),
+    voiceList: document.getElementById("voice-list"),
     speedDecBtn: document.getElementById("speed-dec-btn"),
     speedSelect: document.getElementById("speed-select"),
     speedIncBtn: document.getElementById("speed-inc-btn"),
@@ -138,6 +140,7 @@ document.addEventListener("DOMContentLoaded", () => {
     libraryDrawerOpen: false,
     tocCollapsedDesktop: false,
     tocDrawerOpenMobile: false,
+    voiceMenuOpen: false,
     sleepMenuOpen: false,
     toolsMenuOpen: false,
     isDownloadingPrompt: false,
@@ -165,7 +168,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function hasOpenOverlay() {
-    if (state.sleepMenuOpen || state.toolsMenuOpen) return true;
+    if (state.voiceMenuOpen || state.sleepMenuOpen || state.toolsMenuOpen) return true;
     if (state.mode === "reader" && state.libraryDrawerOpen) return true;
     if (state.mode === "reader" && isMobileViewport() && state.tocDrawerOpenMobile) return true;
     return false;
@@ -189,6 +192,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const showBackdrop =
       inReader && (state.libraryDrawerOpen || (mobile && state.tocDrawerOpenMobile));
     els.overlayBackdrop.hidden = !showBackdrop;
+
+    els.voiceMenu.hidden = !state.voiceMenuOpen;
+    els.voiceBtn.setAttribute("aria-expanded", String(state.voiceMenuOpen));
+    els.voiceBtn.classList.toggle("is-active", state.voiceMenuOpen);
+
     els.sleepMenu.hidden = !state.sleepMenuOpen;
     els.sleepBtn.setAttribute("aria-expanded", String(state.sleepMenuOpen));
 
@@ -280,6 +288,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function closeAllOverlays() {
+    state.voiceMenuOpen = false;
     state.sleepMenuOpen = false;
     state.toolsMenuOpen = false;
     state.libraryDrawerOpen = false;
@@ -448,6 +457,42 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function formatVoiceLabel(voice) {
+    const genderLabel = voice.gender === "female" ? "Female" : "Male";
+    if (voice.name.toLowerCase().includes(genderLabel.toLowerCase())) {
+      return voice.name;
+    }
+    return `${voice.name} (${genderLabel})`;
+  }
+
+  function createVoiceOptionButton(voiceId, label, isSelected) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = isSelected ? "voice-option is-active" : "voice-option";
+    button.setAttribute("role", "menuitemradio");
+    button.setAttribute("aria-checked", String(isSelected));
+    button.dataset.voiceId = voiceId;
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "voice-option-label";
+    textSpan.textContent = label;
+
+    const checkSpan = document.createElement("span");
+    checkSpan.className = "voice-option-check";
+    checkSpan.setAttribute("aria-hidden", "true");
+    checkSpan.textContent = "✓";
+
+    button.append(textSpan, checkSpan);
+    return button;
+  }
+
+  function updateVoiceButtonTitle(voiceId, speedValue) {
+    const match = state.voices.find((v) => v.id === voiceId);
+    const voiceLabel = match ? match.name : voiceId || "Default";
+    const speedLabel = formatSpeed(speedValue ?? player.pendingSpeed ?? 1.0);
+    els.voiceBtn.title = `Voice: ${voiceLabel} · ${speedLabel}`;
+  }
+
   function renderVoicesSelect(selectedVoice) {
     const current = selectedVoice || player.voice;
     const fragment = document.createDocumentFragment();
@@ -461,31 +506,43 @@ document.addEventListener("DOMContentLoaded", () => {
     for (const group of groups) {
       const matching = state.voices.filter((v) => v.accent === group.accent);
       if (!matching.length) continue;
-      const optgroup = document.createElement("optgroup");
-      optgroup.label = group.label;
+
+      const heading = document.createElement("div");
+      heading.className = "voice-group-heading";
+      heading.textContent = group.label;
+      fragment.appendChild(heading);
+
       for (const voice of matching) {
-        const option = document.createElement("option");
-        option.value = voice.id;
-        const genderLabel = voice.gender === "female" ? "Female" : "Male";
-        option.textContent = `${voice.name} (${genderLabel})`;
-        if (voice.id === current) {
-          option.selected = true;
-          matched = true;
-        }
-        optgroup.appendChild(option);
+        const isSelected = voice.id === current;
+        if (isSelected) matched = true;
+        fragment.appendChild(
+          createVoiceOptionButton(voice.id, formatVoiceLabel(voice), isSelected)
+        );
       }
-      fragment.appendChild(optgroup);
     }
 
     if (!matched && current) {
-      const fallback = document.createElement("option");
-      fallback.value = current;
-      fallback.textContent = current;
-      fallback.selected = true;
-      fragment.appendChild(fallback);
+      fragment.appendChild(createVoiceOptionButton(current, current, true));
     }
 
-    els.voiceSelect.replaceChildren(fragment);
+    els.voiceList.replaceChildren(fragment);
+    updateVoiceButtonTitle(current, player.pendingSpeed);
+  }
+
+  function syncVoiceSelection(selectedVoice, speedValue) {
+    const current = selectedVoice || player.voice;
+    const options = els.voiceList.querySelectorAll(".voice-option");
+    let matched = false;
+    for (const option of options) {
+      const isSelected = option.dataset.voiceId === current;
+      if (isSelected) matched = true;
+      option.classList.toggle("is-active", isSelected);
+      option.setAttribute("aria-checked", String(isSelected));
+    }
+    if (!matched && current) {
+      renderVoicesSelect(current);
+    }
+    updateVoiceButtonTitle(current, speedValue);
   }
 
   async function refreshVoices() {
@@ -999,9 +1056,7 @@ document.addEventListener("DOMContentLoaded", () => {
       els.playbackStatusText.textContent = "";
     }
 
-    if (snapshot.voice && els.voiceSelect.value !== snapshot.voice) {
-      renderVoicesSelect(snapshot.voice);
-    }
+    syncVoiceSelection(snapshot.voice, snapshot.pendingSpeed);
     syncSpeedSelect(snapshot.pendingSpeed);
 
     const sleepActive = snapshot.sleepMode !== "off";
@@ -1259,6 +1314,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.mode = "reader";
       state.libraryDrawerOpen = false;
       state.tocDrawerOpenMobile = false;
+      state.voiceMenuOpen = false;
       state.sleepMenuOpen = false;
       state.toolsMenuOpen = false;
       state.confirmDeleteBookId = null;
@@ -1495,6 +1551,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (state.mode !== "reader") return;
       state.libraryDrawerOpen = !state.libraryDrawerOpen;
       state.tocDrawerOpenMobile = false;
+      state.voiceMenuOpen = false;
       state.sleepMenuOpen = false;
       state.toolsMenuOpen = false;
       syncOverlayUI();
@@ -1510,6 +1567,7 @@ document.addEventListener("DOMContentLoaded", () => {
       blurPointerButton(e);
       e.stopPropagation();
       state.toolsMenuOpen = !state.toolsMenuOpen;
+      state.voiceMenuOpen = false;
       state.sleepMenuOpen = false;
       state.libraryDrawerOpen = false;
       state.tocDrawerOpenMobile = false;
@@ -1582,6 +1640,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         state.tocCollapsedDesktop = !state.tocCollapsedDesktop;
       }
+      state.voiceMenuOpen = false;
       state.sleepMenuOpen = false;
       state.toolsMenuOpen = false;
       syncOverlayUI();
@@ -1652,10 +1711,30 @@ document.addEventListener("DOMContentLoaded", () => {
       goNextChapter();
     });
 
-    // Voice & Speed controls
-    els.voiceSelect.addEventListener("change", (e) => {
-      player.setVoice(e.target.value);
-      e.target.blur();
+    // Voice & Speed popout menu
+    els.voiceBtn.addEventListener("click", (e) => {
+      blurPointerButton(e);
+      e.stopPropagation();
+      state.voiceMenuOpen = !state.voiceMenuOpen;
+      state.sleepMenuOpen = false;
+      state.toolsMenuOpen = false;
+      syncOverlayUI();
+      if (state.voiceMenuOpen) {
+        const activeOption = els.voiceList.querySelector(".voice-option.is-active");
+        activeOption?.scrollIntoView({ block: "nearest" });
+      }
+    });
+    els.voiceList.addEventListener("click", (e) => {
+      const target = e.target;
+      const option = target instanceof Element ? target.closest(".voice-option") : null;
+      if (!option) return;
+      blurPointerButton(e);
+      const voiceId = option.dataset.voiceId;
+      if (voiceId) {
+        player.setVoice(voiceId);
+      }
+      state.voiceMenuOpen = false;
+      syncOverlayUI();
     });
     els.speedSelect.addEventListener("change", (e) => {
       player.setSpeed(Number(e.target.value));
@@ -1675,6 +1754,7 @@ document.addEventListener("DOMContentLoaded", () => {
       blurPointerButton(e);
       e.stopPropagation();
       state.sleepMenuOpen = !state.sleepMenuOpen;
+      state.voiceMenuOpen = false;
       state.toolsMenuOpen = false;
       syncOverlayUI();
     });
@@ -1697,6 +1777,15 @@ document.addEventListener("DOMContentLoaded", () => {
     document.addEventListener("click", (e) => {
       const target = e.target;
       let changed = false;
+      if (
+        state.voiceMenuOpen &&
+        target instanceof Node &&
+        !els.voiceMenu.contains(target) &&
+        !els.voiceBtn.contains(target)
+      ) {
+        state.voiceMenuOpen = false;
+        changed = true;
+      }
       if (
         state.sleepMenuOpen &&
         target instanceof Node &&

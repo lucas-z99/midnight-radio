@@ -411,6 +411,12 @@
     </div>
 
     <footer id="player-bar" class="player-bar" hidden>
+      <div class="player-section player-progress">
+        <span id="chunk-progress-label" class="chunk-progress-label">Chunk 0 / 0</span>
+        <span id="playback-spinner" class="spinner spinner-sm" aria-hidden="true" hidden></span>
+        <span id="playback-status-text" class="playback-status-text" aria-live="polite"></span>
+      </div>
+
       <div class="player-section player-transport">
         <button
           id="prev-chapter-btn"
@@ -489,48 +495,73 @@
         </button>
       </div>
 
-      <div class="player-section player-progress">
-        <span id="chunk-progress-label" class="chunk-progress-label">Chunk 0 / 0</span>
-        <span id="playback-spinner" class="spinner spinner-sm" aria-hidden="true" hidden></span>
-        <span id="playback-status-text" class="playback-status-text" aria-live="polite"></span>
-      </div>
-
       <div class="player-section player-controls">
-        <label class="control-group" title="Voice">
-          <span class="control-label">Voice</span>
-          <select id="voice-select" class="control-select" aria-label="Voice"></select>
-        </label>
+        <div class="voice-wrapper">
+          <button
+            id="voice-btn"
+            class="btn btn-secondary voice-btn"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="voice-menu"
+            title="Voice &amp; speed"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+            <span>Voice</span>
+          </button>
 
-        <div class="control-group speed-group" title="Speed ([ / ])">
-          <span class="control-label">Speed</span>
-          <button
-            id="speed-dec-btn"
-            class="step-btn"
-            type="button"
-            aria-label="Decrease playback speed"
-            title="Slower ([)"
+          <div
+            id="voice-menu"
+            class="voice-menu"
+            role="menu"
+            aria-label="Voice and speed"
+            hidden
           >
-            &minus;
-          </button>
-          <select id="speed-select" class="control-select speed-select" aria-label="Playback speed">
-            <option value="0.75">0.75x</option>
-            <option value="0.9">0.9x</option>
-            <option value="1">1.0x</option>
-            <option value="1.15">1.15x</option>
-            <option value="1.25">1.25x</option>
-            <option value="1.5">1.5x</option>
-            <option value="1.75">1.75x</option>
-            <option value="2">2.0x</option>
-          </select>
-          <button
-            id="speed-inc-btn"
-            class="step-btn"
-            type="button"
-            aria-label="Increase playback speed"
-            title="Faster (])"
-          >
-            +
-          </button>
+            <div class="voice-menu-speed" role="group" aria-labelledby="voice-speed-label">
+              <span id="voice-speed-label" class="voice-menu-speed-label">Speed</span>
+              <div class="speed-stepper" title="Speed ([ / ])">
+                <button
+                  id="speed-dec-btn"
+                  class="step-btn"
+                  type="button"
+                  aria-label="Decrease playback speed"
+                  title="Slower ([)"
+                >
+                  &minus;
+                </button>
+                <select id="speed-select" class="control-select speed-select" aria-label="Playback speed">
+                  <option value="0.8">0.8x</option>
+                  <option value="0.9">0.9x</option>
+                  <option value="1">1.0x</option>
+                  <option value="1.1">1.1x</option>
+                  <option value="1.2">1.2x</option>
+                  <option value="1.3">1.3x</option>
+                  <option value="1.4">1.4x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="1.6">1.6x</option>
+                  <option value="1.7">1.7x</option>
+                  <option value="1.8">1.8x</option>
+                  <option value="1.9">1.9x</option>
+                  <option value="2">2.0x</option>
+                </select>
+                <button
+                  id="speed-inc-btn"
+                  class="step-btn"
+                  type="button"
+                  aria-label="Increase playback speed"
+                  title="Faster (])"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div id="voice-list" class="voice-list" role="group" aria-label="Voice"></div>
+          </div>
         </div>
 
         <div class="sleep-wrapper">

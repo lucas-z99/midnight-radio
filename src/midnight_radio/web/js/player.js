@@ -1,7 +1,9 @@
 import { ApiError, fetchChunkAudioBlob } from "./api.js";
 
-export const SPEED_PRESETS = Object.freeze([0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0]);
-export const MIN_SPEED = 0.75;
+export const SPEED_PRESETS = Object.freeze([
+  0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
+]);
+export const MIN_SPEED = 0.8;
 export const MAX_SPEED = 2.0;
 export const SPEED_DEBOUNCE_MS = 250;
 export const LOOKAHEAD_COUNT = 2;
